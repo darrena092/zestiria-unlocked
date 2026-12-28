@@ -5,6 +5,7 @@
 #include "config.h"
 #include "memory.h"
 #include "options_menu.h"
+#include "character_step.h"
 #include "cutscene_anim.h"
 #include "fps.h"
 #include "ultrawide.h"
@@ -72,7 +73,11 @@ static void patch_init(HMODULE self_module)
            (unsigned)mem_image_base(), (unsigned)mem_image_size());
 
     if (fps_init())
+    {
         cutscene_anim_init();
+        if (g_cfg.fix_high_fps_logic)
+            character_step_init();
+    }
     ultrawide_init();
     enhancements_init();
     autotest_init();

@@ -94,7 +94,7 @@ typedef struct {
     char    text[128];
 } TestCmd;
 
-#define MAX_TEST_CMDS 128
+#define MAX_TEST_CMDS 512
 #define MAX_SYNTH_EVS 32
 
 static bool    g_active = false;
@@ -509,7 +509,7 @@ static void parse_script(const char *script_path)
         return;
     }
 
-    char buf[8192];
+    static char buf[32768];
     DWORD nread = 0;
     ReadFile(f, buf, sizeof(buf) - 1, &nread, NULL);
     CloseHandle(f);

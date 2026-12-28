@@ -1,0 +1,160 @@
+# The patch's rows in Graphics Settings, with a pad: change every row and Confirm, back out without
+# confirming, Reset, then load a save to see the result. run_test.sh puts tz_patch.ini back afterwards
+# and leaves the changed one in test_shots/tz_patch.ini.after.
+padmode 1
+wait 9500
+pad A 150
+wait 2500
+pad START 180
+wait 600
+pad A 180
+wait 2500
+pad A 180
+wait 1800
+# Title menu -> Graphics Settings (the first D-pad press is ignored)
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad A 180
+wait 1500
+fps display
+# Framerate: Display -> 240
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad LEFT 120
+wait 250
+shot 01_framerate_240.bmp
+stats pending
+# Cutscene framerate -> 30, bars -> Off, HUD -> Centered, field of view -> 1.2x, prompts -> Xbox
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad RIGHT 120
+wait 250
+pad DOWN 120
+wait 250
+pad LEFT 120
+wait 250
+pad DOWN 120
+wait 250
+pad RIGHT 120
+wait 250
+pad DOWN 120
+wait 250
+pad RIGHT 120
+wait 250
+pad RIGHT 120
+wait 250
+pad DOWN 120
+wait 250
+pad RIGHT 120
+wait 400
+shot 02_all_changed.bmp
+# Confirm, Yes
+pad START 180
+wait 1500
+shot 03_confirm_window.bmp
+pad UP 120
+wait 300
+pad A 180
+wait 2000
+stats confirmed
+shot 04_title.bmp
+# Open it again: the values are still there. Change Framerate and prompts, then Back, Yes (discard)
+pad A 180
+wait 1500
+shot 05_reopened.bmp
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad LEFT 120
+wait 250
+pad LEFT 120
+wait 400
+shot 06_changed_again.bmp
+pad B 180
+wait 1500
+shot 07_back_window.bmp
+pad UP 120
+wait 300
+pad A 180
+wait 2000
+stats backed_out
+# Reset, Yes: the patch's defaults, still pending. Then Back, Yes
+pad A 180
+wait 1500
+pad Y 180
+wait 1500
+pad UP 120
+wait 300
+pad A 180
+wait 1000
+shot 08_reset_top.bmp
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+wait 400
+shot 09_reset_bottom.bmp
+pad B 180
+wait 1500
+pad UP 120
+wait 300
+pad A 180
+wait 2000
+stats reset_backed_out
+# Continue -> field, with the confirmed values
+pad UP 120
+wait 300
+pad UP 120
+wait 300
+pad A 180
+wait 1500
+pad A 180
+wait 800
+pad UP 120
+wait 300
+pad A 180
+wait 7000
+shot 10_field.bmp
+stats field
+exit
