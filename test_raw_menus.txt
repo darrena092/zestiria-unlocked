@@ -1,0 +1,54 @@
+# Capture raw 21:9 (MenuPillarbox=0) screenshots of in-game Pause, Controls, Camp Menu (E), Area Map (M)
+fps 2
+menupillar 0
+wait 9500
+key 40 150
+wait 2500
+key 41 180
+wait 600
+key 40 180
+wait 3500
+key 40 180
+wait 1800
+key 81 120
+wait 300
+key 40 180
+wait 1500
+key 40 180
+wait 800
+key 82 120
+wait 300
+key 40 180
+wait 7000
+# 1. Open In-Game Camp Menu (E = 8)
+key 8 180
+wait 1800
+shot raw_01_camp_menu.bmp
+stats raw_camp
+# Close Camp Menu (Esc = 41)
+key 41 180
+wait 1500
+# 2. Open In-Game Area Map (M = 16)
+key 16 180
+wait 1500
+shot raw_02_area_map.bmp
+stats raw_areamap
+# Close Area Map (Esc = 41)
+key 41 180
+wait 1500
+# 3. Open In-Game Pause Menu (Esc = 41)
+key 41 180
+wait 1200
+shot raw_03_pause_menu.bmp
+stats raw_pause
+# 4. Open Controls inside Pause (Down x2, Return)
+key 81 120
+wait 250
+key 81 120
+wait 250
+key 40 180
+wait 1200
+shot raw_04_controls.bmp
+stats raw_controls
+wait 150
+exit

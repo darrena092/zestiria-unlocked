@@ -1,0 +1,62 @@
+# Verify 16:9 side-bar blackout on Title, Pause, Controls, Save Point menu, and full 21:9 on field
+fps 2
+wait 9500
+# Confirm English audio
+key 40 150
+wait 2500
+# Skip intro video
+key 41 180
+wait 600
+key 40 180
+wait 3500
+# Dismiss PRESS ANY KEY -> Title Menu
+key 40 180
+wait 1800
+shot 01_title_menu.bmp
+stats title_menu
+# Continue -> Load Inside Circular Hall
+key 81 120
+wait 300
+key 40 180
+wait 1500
+key 40 180
+wait 800
+key 82 120
+wait 300
+key 40 180
+wait 7000
+# 1. Field Gameplay (MUST BE FULL 21:9 ULTRAWIDE WITH TOP-LEFT MINIMAP!)
+shot 02_field_ultrawide.bmp
+stats field_ultrawide
+# 2. In-Game Pause Menu (Esc = 41 -> MUST HAVE PURE BLACK SIDES + MINIMAP ABOVE LEGEND!)
+key 41 180
+wait 1200
+shot 03_pause_menu.bmp
+stats pause_menu
+# 3. Open Controls inside Pause Menu (Down x2, Return)
+key 81 120
+wait 250
+key 81 120
+wait 250
+key 40 180
+wait 1200
+shot 04_pause_controls.bmp
+stats pause_controls
+# Exit Controls -> Pause -> Field
+key 41 180
+wait 800
+key 41 180
+wait 1200
+shot 05_field_resumed.bmp
+stats field_resumed
+# 4. Interact with Save Point (Return = 40) -> In-Game Save Menu
+key 40 180
+wait 1500
+shot 06_save_menu.bmp
+stats save_menu
+# Close Save Menu -> Field
+key 41 180
+wait 1200
+shot 07_field_final.bmp
+stats field_final
+exit

@@ -1,0 +1,60 @@
+# Verify native in-line Framerate option in Graphics Settings AND load save into live field!
+wait 9500
+# Confirm audio language (English): Return (40)
+key 40 150
+wait 2500
+# Skip intro video
+key 41 180
+wait 600
+key 40 180
+wait 2000
+# Dismiss "PRESS ANY KEY"
+key 40 180
+wait 1800
+# Navigate to Graphics Settings (Down=81 x3, Return=40)
+key 81 120
+wait 350
+key 81 120
+wait 350
+key 81 120
+wait 350
+key 40 180
+wait 1800
+# Move cursor down x2 onto Framerate row and screenshot!
+key 81 120
+wait 350
+key 81 120
+wait 350
+shot 01_gfx_fps_row.bmp
+# Test toggling Framerate with Left (80) -> 60 FPS -> Left -> 30 FPS!
+key 80 120
+wait 800
+shot 02_gfx_fps_60.bmp
+stats gfx_after_toggle
+# Back to Title Screen (Esc=41) -> confirm discard/exit if prompted
+key 41 180
+wait 1200
+key 80 120
+wait 300
+key 40 180
+wait 1200
+# Move up to Continue (Up=82 x2, Return=40)
+key 82 120
+wait 350
+key 82 120
+wait 350
+key 40 180
+wait 1800
+# Select first save slot & screenshot confirmation dialog, then confirm Yes!
+key 40 180
+wait 1000
+shot 03_load_confirm.bmp
+key 82 120
+wait 300
+key 80 120
+wait 300
+key 40 180
+wait 7500
+shot 04_field.bmp
+stats field_loaded
+exit

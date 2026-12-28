@@ -1,0 +1,57 @@
+# Final verification: faithful 30 FPS default + area transition crossfade check
+wait 9500
+# Confirm English audio
+key 40 150
+wait 2500
+# Skip intro
+key 41 180
+wait 600
+key 40 180
+wait 2000
+# Dismiss PRESS ANY KEY
+key 40 180
+wait 1800
+# Verify faithful 30 FPS default!
+stats boot_default_30fps
+# Open Graphics Settings and verify "Framerate < 30 FPS" default
+key 81 120
+wait 300
+key 81 120
+wait 300
+key 81 120
+wait 300
+key 40 180
+wait 1500
+key 81 120
+wait 300
+key 81 120
+wait 300
+shot 01_default_30fps_menu.bmp
+# Exit Graphics Settings -> Continue -> Load save
+key 41 180
+wait 1200
+key 82 120
+wait 300
+key 82 120
+wait 300
+key 40 180
+wait 1500
+key 40 180
+wait 800
+key 82 120
+wait 300
+key 40 180
+wait 7000
+# Switch to 175 Hz (memory-only, doesn't touch tz_patch.ini!) and run straight to the exit door
+fps 2
+wait 300
+key 26 5500
+key 40 180
+wait 250
+shot 02_crossfade_a.bmp
+wait 250
+shot 03_crossfade_b.bmp
+wait 1500
+shot 04_after_door.bmp
+stats final_check
+exit

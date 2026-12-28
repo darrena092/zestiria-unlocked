@@ -1,0 +1,59 @@
+# Full automated verification: Graphics Settings (175 Hz label), Top-Left Minimap, Running, & Area Transition
+wait 9500
+# Confirm English audio
+key 40 150
+wait 2500
+# Skip intro video
+key 41 180
+wait 600
+key 40 180
+wait 2000
+# Dismiss PRESS ANY KEY
+key 40 180
+wait 1800
+# 1. Open Graphics Settings & verify "Framerate < Variable (175 Hz)"
+key 81 120
+wait 300
+key 81 120
+wait 300
+key 81 120
+wait 300
+key 40 180
+wait 1500
+key 81 120
+wait 300
+key 81 120
+wait 300
+shot 01_gfx_175hz_label.bmp
+# Exit Graphics Settings (no changes made -> Esc returns straight to Title!)
+key 41 180
+wait 1200
+# 2. Go to Continue (Up x2, Return) and load save slot!
+key 82 120
+wait 300
+key 82 120
+wait 300
+key 40 180
+wait 1500
+key 40 180
+wait 800
+key 82 120
+wait 300
+key 40 180
+wait 7000
+# 3. Verify Minimap anchored at 21:9 top-left corner (span vs centered)
+shot 02_minimap_topleft.bmp
+hud centered
+wait 200
+shot 03_minimap_centered.bmp
+hud span
+wait 200
+# 4. Run straight down corridor through the green exit doorway into next area (test CCrossFade!)
+key 26 2400
+shot 04_corridor_mid.bmp
+key 26 2000
+shot 05_transition_or_next.bmp
+wait 1200
+shot 06_after_transition.bmp
+stats final_175hz
+exit

@@ -1,0 +1,57 @@
+# Verify hybrid behavior: 16:9 blackout on takeover menus (Title/Camp) + native 21:9 on transparent overlays (Pause/Controls/AreaMap)
+fps 2
+wait 9500
+key 40 150
+wait 2500
+key 41 180
+wait 600
+key 40 180
+wait 3500
+# 1. Title Screen (takeover -> black sides)
+shot ov_01_title.bmp
+stats ov_title
+key 40 180
+wait 1800
+# Continue -> Load Inside Circular Hall
+key 81 120
+wait 300
+key 40 180
+wait 1500
+key 40 180
+wait 800
+key 82 120
+wait 300
+key 40 180
+wait 7000
+# 2. Camp Menu (E = 8 -> takeover -> black sides)
+key 8 180
+wait 1800
+shot ov_02_camp.bmp
+stats ov_camp
+key 41 180
+wait 1500
+# 3. In-Game Pause Menu (Esc = 41 -> transparent overlay -> FULL 21:9!)
+key 41 180
+wait 1200
+shot ov_03_pause.bmp
+stats ov_pause
+# 4. In-Game Controls (Down x2, Return -> transparent overlay!)
+key 81 120
+wait 250
+key 81 120
+wait 250
+key 40 180
+wait 1200
+shot ov_04_controls.bmp
+stats ov_controls
+# Exit Controls -> Pause -> Field
+key 41 180
+wait 800
+key 40 180
+wait 1200
+# 5. In-Game Area Map (M = 16)
+key 16 180
+wait 1500
+shot ov_05_areamap.bmp
+stats ov_areamap
+exit

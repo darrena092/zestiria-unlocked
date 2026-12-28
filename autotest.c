@@ -1,0 +1,631 @@
+/*
+ * Non-intrusive Automated Headless Test Harness (dormant unless TZ_AUTOTEST_SCRIPT is set).
+ *
+ * Features:
+ *  - Captures GPU backbuffer screenshots directly from IDirect3DDevice9 (no window capture needed).
+ *  - Injects synthetic SDL2 keyboard events & keystate via SDL2 dynapi table (zero desktop input).
+ *  - Measures real FPS/frame-time telemetry and cleanly exits on script completion.
+ */
+#include "autotest.h"
+#include "config.h"
+#include "fps.h"
+#include "ultrawide.h"
+#include "memory.h"
+
+#include <xinput.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Minimal D3D9 surface structs/methods for GPU backbuffer readback */
+typedef struct {
+    DWORD Format;
+    DWORD Type;
+    DWORD Usage;
+    DWORD Pool;
+    DWORD MultiSampleType;
+    DWORD MultiSampleQuality;
+    UINT  Width;
+    UINT  Height;
+} TZ_D3DSURFACE_DESC;
+
+typedef struct {
+    INT   Pitch;
+    void *pBits;
+} TZ_D3DLOCKED_RECT;
+
+typedef ULONG   (STDMETHODCALLTYPE *PFN_Rel)(void *obj);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_GetBB)(void *dev, UINT sc, UINT idx, DWORD type, void **ppSurf);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateOffscreen)(void *dev, UINT w, UINT h, DWORD fmt, DWORD pool, void **ppSurf, HANDLE *pShared);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_GetRTData)(void *dev, void *pRT, void *pDst);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_SurfGetDesc)(void *surf, TZ_D3DSURFACE_DESC *desc);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_SurfLockRect)(void *surf, TZ_D3DLOCKED_RECT *lr, const RECT *rect, DWORD flags);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_SurfUnlockRect)(void *surf);
+
+#define TZ_D3DPOOL_SYSTEMMEM 2u
+#define TZ_D3DLOCK_READONLY  0x00000010u
+
+/* Minimal SDL2 event struct (56 bytes on SDL2) */
+typedef struct {
+    uint32_t type;      /* 0x300 = SDL_KEYDOWN, 0x301 = SDL_KEYUP */
+    uint32_t timestamp;
+    uint32_t windowID;
+    uint8_t  state;     /* 1 = pressed, 0 = released */
+    uint8_t  repeat;
+    uint8_t  padding2;
+    uint8_t  padding3;
+    int32_t  scancode;
+    int32_t  sym;
+    uint16_t mod;
+    uint16_t pad_mod;
+    uint32_t unused;
+    uint8_t  rest[20];
+} TZ_SDL_Event;
+
+typedef int            (__cdecl *PFN_SDL_PollEvent)(TZ_SDL_Event *ev);
+typedef const uint8_t* (__cdecl *PFN_SDL_GetKeyboardState)(int *numkeys);
+
+typedef enum {
+    CMD_WAIT,
+    CMD_FPS,
+    CMD_HUD,
+    CMD_MENUPILLAR,
+    CMD_KEY,
+    CMD_PAD,
+    CMD_STICK,
+    CMD_SHOT,
+    CMD_STATS,
+    CMD_EXIT
+} CmdType;
+
+typedef struct {
+    CmdType type;
+    int     arg1;
+    int     arg2;
+    int     arg3;
+    char    text[128];
+} TestCmd;
+
+#define MAX_TEST_CMDS 128
+#define MAX_SYNTH_EVS 32
+
+static bool    g_active = false;
+static char    g_out_dir[MAX_PATH] = {0};
+static TestCmd g_cmds[MAX_TEST_CMDS];
+static int     g_num_cmds = 0;
+static int     g_cur_cmd = 0;
+static DWORD   g_cmd_start_tick = 0;
+static bool    g_cmd_started = false;
+
+/* Synthetic SDL2 input state */
+static bool                     g_sdl_hooked = false;
+static PFN_SDL_PollEvent        g_orig_sdl_poll = NULL;
+static PFN_SDL_GetKeyboardState g_orig_sdl_kbd = NULL;
+static uint8_t                  g_synth_keys[512];
+static uint8_t                  g_merged_keys[512];
+static TZ_SDL_Event             g_ev_queue[MAX_SYNTH_EVS];
+static int                      g_ev_head = 0;
+static int                      g_ev_tail = 0;
+static int                      g_held_scancode = -1;
+static DWORD                    g_hold_until_tick = 0;
+
+/* Virtual Xbox 360 gamepad state (injected via our own xinput1_3.dll!) */
+static WORD                     g_pad_buttons = 0;
+static SHORT                    g_pad_lx = 0;
+static SHORT                    g_pad_ly = 0;
+static DWORD                    g_pad_until_tick = 0;
+static DWORD                    g_pad_packet = 1;
+static bool                     g_pad_busy = false;
+
+/* FPS telemetry */
+static DWORD g_fps_window_start = 0;
+static int   g_fps_window_frames = 0;
+static float g_measured_fps = 0.0f;
+
+static int scancode_to_sym(int sc)
+{
+    switch (sc)
+    {
+    case 40: return 13;         /* Return */
+    case 41: return 27;         /* Escape */
+    case 43: return 9;          /* Tab */
+    case 44: return ' ';        /* Space */
+    case 79: return 0x4000004F; /* Right */
+    case 80: return 0x40000050; /* Left */
+    case 81: return 0x40000051; /* Down */
+    case 82: return 0x40000052; /* Up */
+    case 26: return 'w';
+    case 4:  return 'a';
+    case 22: return 's';
+    case 7:  return 'd';
+    case 8:  return 'e';
+    case 16: return 'm';
+    default: return sc;
+    }
+}
+
+static WORD parse_pad_button(const char *s)
+{
+    if (strcmp(s, "A") == 0)     return XINPUT_GAMEPAD_A;
+    if (strcmp(s, "B") == 0)     return XINPUT_GAMEPAD_B;
+    if (strcmp(s, "X") == 0)     return XINPUT_GAMEPAD_X;
+    if (strcmp(s, "Y") == 0)     return XINPUT_GAMEPAD_Y;
+    if (strcmp(s, "START") == 0) return XINPUT_GAMEPAD_START;
+    if (strcmp(s, "BACK") == 0)  return XINPUT_GAMEPAD_BACK;
+    if (strcmp(s, "UP") == 0)    return XINPUT_GAMEPAD_DPAD_UP;
+    if (strcmp(s, "DOWN") == 0)  return XINPUT_GAMEPAD_DPAD_DOWN;
+    if (strcmp(s, "LEFT") == 0)  return XINPUT_GAMEPAD_DPAD_LEFT;
+    if (strcmp(s, "RIGHT") == 0) return XINPUT_GAMEPAD_DPAD_RIGHT;
+    if (strcmp(s, "LB") == 0)    return XINPUT_GAMEPAD_LEFT_SHOULDER;
+    if (strcmp(s, "RB") == 0)    return XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    return 0;
+}
+
+bool autotest_fill_xinput_state(DWORD user_index, void *p_xinput_state)
+{
+    if (!g_active || user_index != 0 || !p_xinput_state)
+        return false;
+    XINPUT_STATE *st = (XINPUT_STATE *)p_xinput_state;
+    memset(st, 0, sizeof(*st));
+    st->dwPacketNumber = g_pad_packet;
+    st->Gamepad.wButtons = g_pad_buttons;
+    st->Gamepad.sThumbLX = g_pad_lx;
+    st->Gamepad.sThumbLY = g_pad_ly;
+    return true;
+}
+
+static void push_synth_key_event(int scancode, bool down)
+{
+    int next = (g_ev_tail + 1) % MAX_SYNTH_EVS;
+    if (next == g_ev_head)
+        return;
+
+    TZ_SDL_Event *ev = &g_ev_queue[g_ev_tail];
+    memset(ev, 0, sizeof(*ev));
+    ev->type      = down ? 0x300u : 0x301u;
+    ev->timestamp = GetTickCount();
+    ev->windowID  = 1;
+    ev->state     = down ? 1 : 0;
+    ev->scancode  = scancode;
+    ev->sym       = scancode_to_sym(scancode);
+    g_ev_tail = next;
+
+    if (scancode >= 0 && scancode < 512)
+        g_synth_keys[scancode] = down ? 1 : 0;
+}
+
+static int __cdecl hook_sdl_poll_event(TZ_SDL_Event *ev)
+{
+    if (g_ev_head != g_ev_tail)
+    {
+        if (ev)
+            *ev = g_ev_queue[g_ev_head];
+        g_ev_head = (g_ev_head + 1) % MAX_SYNTH_EVS;
+        return 1;
+    }
+    return g_orig_sdl_poll ? g_orig_sdl_poll(ev) : 0;
+}
+
+static const uint8_t * __cdecl hook_sdl_get_kbd(int *numkeys)
+{
+    int n = 512;
+    const uint8_t *real_keys = g_orig_sdl_kbd ? g_orig_sdl_kbd(&n) : NULL;
+    if (n > 512) n = 512;
+    if (numkeys) *numkeys = n;
+
+    for (int i = 0; i < n; i++)
+        g_merged_keys[i] = (real_keys ? real_keys[i] : 0) | g_synth_keys[i];
+    return g_merged_keys;
+}
+
+/* Hook an SDL2 dynapi entry (`A1 <slot_va> FF E0`: mov eax, [slot]; jmp eax) */
+static bool hook_sdl_dynapi(void *export_addr, void *hook_fn, void **out_orig)
+{
+    uint8_t *p = (uint8_t *)export_addr;
+    if (!p || p[0] != 0xA1 || p[5] != 0xFF || p[6] != 0xE0)
+        return false;
+
+    uint32_t slot_va = 0;
+    memcpy(&slot_va, p + 1, 4);
+    void **slot = (void **)(uintptr_t)slot_va;
+    if (!slot || !*slot)
+        return false;
+
+    *out_orig = *slot;
+    return mem_write(slot, &hook_fn, sizeof(void *), false);
+}
+
+static void try_hook_sdl(void)
+{
+    if (g_sdl_hooked)
+        return;
+
+    HMODULE h_sdl = GetModuleHandleA("SDL2.dll");
+    if (!h_sdl)
+        return;
+
+    void *p_poll = (void *)GetProcAddress(h_sdl, "SDL_PollEvent");
+    void *p_kbd  = (void *)GetProcAddress(h_sdl, "SDL_GetKeyboardState");
+
+    bool ok1 = hook_sdl_dynapi(p_poll, (void *)(uintptr_t)hook_sdl_poll_event, (void **)&g_orig_sdl_poll);
+    bool ok2 = hook_sdl_dynapi(p_kbd,  (void *)(uintptr_t)hook_sdl_get_kbd,    (void **)&g_orig_sdl_kbd);
+    g_sdl_hooked = true;
+    tz_log("autotest: hooked SDL2 dynapi (PollEvent=%d, GetKeyboardState=%d)", (int)ok1, (int)ok2);
+}
+
+static void save_bmp_halfres(const char *path, const uint8_t *src_bits, int pitch, int w, int h)
+{
+    /* Downscale 2x (e.g. 3440x1440 -> 1720x720) for fast, crisp inspection */
+    int dw = w / 2;
+    int dh = h / 2;
+    if (dw <= 0 || dh <= 0) return;
+
+    int row_bytes = (dw * 3 + 3) & ~3;
+    uint32_t img_size = (uint32_t)(row_bytes * dh);
+    uint32_t file_size = 54u + img_size;
+
+    uint8_t hdr[54];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B'; hdr[1] = 'M';
+    memcpy(hdr + 2, &file_size, 4);
+    uint32_t off = 54;
+    memcpy(hdr + 10, &off, 4);
+    uint32_t bih = 40;
+    memcpy(hdr + 14, &bih, 4);
+    int32_t bw = dw, bh = -dh; /* top-down BMP */
+    memcpy(hdr + 18, &bw, 4);
+    memcpy(hdr + 22, &bh, 4);
+    uint16_t planes = 1, bpp = 24;
+    memcpy(hdr + 26, &planes, 2);
+    memcpy(hdr + 28, &bpp, 2);
+    memcpy(hdr + 34, &img_size, 4);
+
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+    {
+        tz_log("autotest: failed to create %s (err=%lu)", path, GetLastError());
+        return;
+    }
+
+    DWORD written = 0;
+    WriteFile(f, hdr, sizeof(hdr), &written, NULL);
+
+    uint8_t *row_buf = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)row_bytes);
+    if (row_buf)
+    {
+        memset(row_buf, 0, (SIZE_T)row_bytes);
+        for (int y = 0; y < dh; y++)
+        {
+            const uint8_t *srow = src_bits + (size_t)(y * 2) * (size_t)pitch;
+            for (int x = 0; x < dw; x++)
+            {
+                const uint8_t *px = srow + (size_t)(x * 2) * 4; /* D3DFMT_X8R8G8B8 / A8R8G8B8 = BGRA */
+                row_buf[x * 3 + 0] = px[0];
+                row_buf[x * 3 + 1] = px[1];
+                row_buf[x * 3 + 2] = px[2];
+            }
+            WriteFile(f, row_buf, (DWORD)row_bytes, &written, NULL);
+        }
+        HeapFree(GetProcessHeap(), 0, row_buf);
+    }
+    CloseHandle(f);
+    tz_log("autotest: saved screenshot %s (%dx%d)", path, dw, dh);
+}
+
+static int WINAPI hook_message_box_a(HWND wnd, LPCSTR text, LPCSTR caption, UINT type)
+{
+    (void)wnd;
+    tz_log("autotest: intercepted MessageBoxA [%s]: %s (type=0x%X)",
+           caption ? caption : "", text ? text : "", type);
+    return IDOK;
+}
+
+static int WINAPI hook_message_box_w(HWND wnd, LPCWSTR text, LPCWSTR caption, UINT type)
+{
+    (void)wnd;
+    char cap_a[128] = {0}, txt_a[512] = {0};
+    if (caption) WideCharToMultiByte(CP_UTF8, 0, caption, -1, cap_a, sizeof(cap_a) - 1, NULL, NULL);
+    if (text)    WideCharToMultiByte(CP_UTF8, 0, text, -1, txt_a, sizeof(txt_a) - 1, NULL, NULL);
+    tz_log("autotest: intercepted MessageBoxW [%s]: %s (type=0x%X)", cap_a, txt_a, type);
+    return IDOK;
+}
+
+static void hook_headless_msgboxes(void)
+{
+    HMODULE h_u32 = GetModuleHandleA("user32.dll");
+    if (!h_u32) h_u32 = LoadLibraryA("user32.dll");
+    if (!h_u32) return;
+    void *pA = (void *)GetProcAddress(h_u32, "MessageBoxA");
+    void *pW = (void *)GetProcAddress(h_u32, "MessageBoxW");
+    if (pA) mem_install_jmp(pA, (void *)(uintptr_t)hook_message_box_a, 5);
+    if (pW) mem_install_jmp(pW, (void *)(uintptr_t)hook_message_box_w, 5);
+}
+
+static void capture_backbuffer(void *dev, const char *filename)
+{
+    void **vt = *(void ***)dev;
+    PFN_GetBB           fn_get_bb  = (PFN_GetBB)(uintptr_t)vt[18];
+    PFN_CreateOffscreen fn_mk_surf = (PFN_CreateOffscreen)(uintptr_t)vt[36];
+    PFN_GetRTData       fn_get_rtd = (PFN_GetRTData)(uintptr_t)vt[32];
+
+    void *bb = NULL;
+    if (fn_get_bb(dev, 0, 0, 0, &bb) != S_OK || !bb)
+    {
+        tz_log("autotest: GetBackBuffer failed");
+        return;
+    }
+
+    void **bb_vt = *(void ***)bb;
+    TZ_D3DSURFACE_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    if (((PFN_SurfGetDesc)(uintptr_t)bb_vt[12])(bb, &desc) == S_OK && desc.Width > 0 && desc.Height > 0)
+    {
+        void *sys = NULL;
+        if (fn_mk_surf(dev, desc.Width, desc.Height, desc.Format, TZ_D3DPOOL_SYSTEMMEM, &sys, NULL) == S_OK && sys)
+        {
+            if (fn_get_rtd(dev, bb, sys) == S_OK)
+            {
+                void **sys_vt = *(void ***)sys;
+                TZ_D3DLOCKED_RECT lr;
+                memset(&lr, 0, sizeof(lr));
+                if (((PFN_SurfLockRect)(uintptr_t)sys_vt[13])(sys, &lr, NULL, TZ_D3DLOCK_READONLY) == S_OK && lr.pBits)
+                {
+                    char full_path[MAX_PATH + 140];
+                    snprintf(full_path, sizeof(full_path), "%s\\%s", g_out_dir, filename);
+                    save_bmp_halfres(full_path, (const uint8_t *)lr.pBits, lr.Pitch, (int)desc.Width, (int)desc.Height);
+                    ((PFN_SurfUnlockRect)(uintptr_t)sys_vt[14])(sys);
+                }
+            }
+            else
+            {
+                tz_log("autotest: GetRenderTargetData failed");
+            }
+            ((PFN_Rel)(uintptr_t)(*(void ***)sys)[2])(sys);
+        }
+        else
+        {
+            tz_log("autotest: CreateOffscreenPlainSurface failed (fmt=%lu %ux%u)", desc.Format, desc.Width, desc.Height);
+        }
+    }
+
+    ((PFN_Rel)(uintptr_t)bb_vt[2])(bb);
+}
+
+static void parse_script(const char *script_path)
+{
+    HANDLE f = CreateFileA(script_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+    {
+        tz_log("autotest: cannot open script %s", script_path);
+        return;
+    }
+
+    char buf[8192];
+    DWORD nread = 0;
+    ReadFile(f, buf, sizeof(buf) - 1, &nread, NULL);
+    CloseHandle(f);
+    buf[nread] = '\0';
+
+    char *line = buf;
+    while (*line && g_num_cmds < MAX_TEST_CMDS)
+    {
+        char *eol = strchr(line, '\n');
+        if (eol) *eol = '\0';
+        size_t len = strlen(line);
+        if (len > 0 && line[len - 1] == '\r') line[len - 1] = '\0';
+
+        while (*line == ' ' || *line == '\t') line++;
+        if (*line != '\0' && *line != '#' && *line != ';')
+        {
+            TestCmd *c = &g_cmds[g_num_cmds];
+            memset(c, 0, sizeof(*c));
+            char op[32] = {0}, a1[128] = {0}, a2[64] = {0}, a3[64] = {0};
+            int cnt = sscanf(line, "%31s %127s %63s %63s", op, a1, a2, a3);
+            if (cnt >= 1)
+            {
+                if (strcmp(op, "wait") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_WAIT; c->arg1 = atoi(a1); g_num_cmds++;
+                }
+                else if (strcmp(op, "fps") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_FPS; c->arg1 = atoi(a1); g_num_cmds++;
+                }
+                else if (strcmp(op, "hud") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_HUD; c->arg1 = (strcmp(a1, "centered") == 0) ? 1 : 0; g_num_cmds++;
+                }
+                else if (strcmp(op, "menupillar") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_MENUPILLAR; c->arg1 = atoi(a1); g_num_cmds++;
+                }
+                else if (strcmp(op, "key") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_KEY; c->arg1 = atoi(a1); c->arg2 = (cnt >= 3) ? atoi(a2) : 120; g_num_cmds++;
+                }
+                else if (strcmp(op, "pad") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_PAD; c->arg1 = (int)parse_pad_button(a1); c->arg2 = (cnt >= 3) ? atoi(a2) : 150; g_num_cmds++;
+                }
+                else if (strcmp(op, "stick") == 0 && cnt >= 4)
+                {
+                    c->type = CMD_STICK; c->arg1 = atoi(a1); c->arg2 = atoi(a2); c->arg3 = atoi(a3); g_num_cmds++;
+                }
+                else if (strcmp(op, "shot") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_SHOT;
+                    snprintf(c->text, sizeof(c->text), "%s", a1);
+                    g_num_cmds++;
+                }
+                else if (strcmp(op, "stats") == 0)
+                {
+                    c->type = CMD_STATS;
+                    snprintf(c->text, sizeof(c->text), "%s", cnt >= 2 ? a1 : "check");
+                    g_num_cmds++;
+                }
+                else if (strcmp(op, "exit") == 0)
+                {
+                    c->type = CMD_EXIT; g_num_cmds++;
+                }
+            }
+        }
+
+        if (!eol) break;
+        line = eol + 1;
+    }
+
+    tz_log("autotest: loaded %d commands from %s", g_num_cmds, script_path);
+}
+
+void autotest_init(void)
+{
+    char script_path[MAX_PATH] = {0};
+    DWORD n = GetEnvironmentVariableA("TZ_AUTOTEST_SCRIPT", script_path, sizeof(script_path));
+    if (n == 0 || n >= sizeof(script_path))
+        return;
+
+    DWORD dn = GetEnvironmentVariableA("TZ_AUTOTEST_DIR", g_out_dir, sizeof(g_out_dir));
+    if (dn == 0 || dn >= sizeof(g_out_dir))
+        snprintf(g_out_dir, sizeof(g_out_dir), "%s", tz_get_dll_dir());
+
+    g_active = true;
+    memset(g_synth_keys, 0, sizeof(g_synth_keys));
+    hook_headless_msgboxes();
+    parse_script(script_path);
+}
+
+bool autotest_is_active(void)
+{
+    return g_active;
+}
+
+void autotest_on_frame(void)
+{
+    if (!g_active)
+        return;
+    if (!g_sdl_hooked)
+        try_hook_sdl();
+}
+
+void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
+{
+    (void)bb_w; (void)bb_h;
+    if (!g_active)
+        return;
+
+    DWORD now = GetTickCount();
+
+    /* Track real FPS */
+    if (g_fps_window_start == 0)
+        g_fps_window_start = now;
+    g_fps_window_frames++;
+    DWORD dt_ms = now - g_fps_window_start;
+    if (dt_ms >= 500)
+    {
+        g_measured_fps = (float)g_fps_window_frames * 1000.0f / (float)dt_ms;
+        g_fps_window_start = now;
+        g_fps_window_frames = 0;
+    }
+
+    /* Release held synthetic key or gamepad input when timer expires */
+    if (g_held_scancode >= 0 && now >= g_hold_until_tick)
+    {
+        push_synth_key_event(g_held_scancode, false);
+        g_held_scancode = -1;
+    }
+    if (g_pad_busy && now >= g_pad_until_tick)
+    {
+        g_pad_buttons = 0;
+        g_pad_lx = 0;
+        g_pad_ly = 0;
+        g_pad_packet++;
+        g_pad_busy = false;
+    }
+
+    if (g_cur_cmd >= g_num_cmds)
+        return;
+
+    TestCmd *c = &g_cmds[g_cur_cmd];
+    if (!g_cmd_started)
+    {
+        g_cmd_started = true;
+        g_cmd_start_tick = now;
+
+        switch (c->type)
+        {
+        case CMD_WAIT:
+            break;
+        case CMD_FPS:
+            fps_set_mode((TzFpsMode)c->arg1, false);
+            g_cur_cmd++; g_cmd_started = false;
+            return;
+        case CMD_HUD:
+            if ((int)g_cfg.hud_mode != c->arg1)
+                ultrawide_toggle_hud_mode();
+            g_cur_cmd++; g_cmd_started = false;
+            return;
+        case CMD_MENUPILLAR:
+            g_cfg.menu_pillarbox = (c->arg1 != 0);
+            g_cur_cmd++; g_cmd_started = false;
+            return;
+        case CMD_KEY:
+            push_synth_key_event(c->arg1, true);
+            g_held_scancode = c->arg1;
+            g_hold_until_tick = now + (DWORD)c->arg2;
+            break;
+        case CMD_PAD:
+            g_pad_buttons = (WORD)c->arg1;
+            g_pad_packet++;
+            g_pad_busy = true;
+            g_pad_until_tick = now + (DWORD)c->arg2;
+            break;
+        case CMD_STICK:
+            g_pad_lx = (SHORT)c->arg1;
+            g_pad_ly = (SHORT)c->arg2;
+            g_pad_packet++;
+            g_pad_busy = true;
+            g_pad_until_tick = now + (DWORD)c->arg3;
+            break;
+        case CMD_SHOT:
+            capture_backbuffer(d3d_device, c->text);
+            g_cur_cmd++; g_cmd_started = false;
+            return;
+        case CMD_STATS:
+        {
+            volatile uint8_t *gs = (volatile uint8_t *)mem_rebase(0x02130308u);
+            char active_gs[160] = {0};
+            size_t pos = 0;
+            for (int i = 0; i <= 36; i++)
+            {
+                if (gs[i] && pos + 8 < sizeof(active_gs))
+                    pos += (size_t)snprintf(active_gs + pos, sizeof(active_gs) - pos, "%s%d", pos ? "," : "", i);
+            }
+            tz_log("autotest: STATS[%s] fps=%.1f mode=%d inCutscene=%d menuPillar=%d gs=[%s]",
+                   c->text, g_measured_fps, (int)fps_get_mode(),
+                   (int)fps_is_in_cutscene(), (int)ultrawide_is_menu_pillarbox_active(), active_gs);
+            g_cur_cmd++; g_cmd_started = false;
+            return;
+        }
+        case CMD_EXIT:
+            tz_log("autotest: script complete, exiting cleanly");
+            ExitProcess(0);
+            return;
+        }
+    }
+
+    if (c->type == CMD_WAIT && (now - g_cmd_start_tick) >= (DWORD)c->arg1)
+    {
+        g_cur_cmd++;
+        g_cmd_started = false;
+    }
+    else if (c->type == CMD_KEY && g_held_scancode < 0)
+    {
+        g_cur_cmd++;
+        g_cmd_started = false;
+    }
+    else if ((c->type == CMD_PAD || c->type == CMD_STICK) && !g_pad_busy)
+    {
+        g_cur_cmd++;
+        g_cmd_started = false;
+    }
+}

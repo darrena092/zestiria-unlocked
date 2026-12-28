@@ -1,0 +1,37 @@
+# Load Darren's save into live field gameplay to inspect minimap & test running at 30 vs 175 Hz
+wait 9500
+# Confirm audio language (English): Return (40)
+key 40 150
+wait 2500
+# Skip intro video
+key 41 180
+wait 600
+key 40 180
+wait 2000
+# Dismiss "PRESS ANY KEY"
+key 40 180
+wait 1800
+# Select Continue (Down=81 x1, Return=40)
+key 81 120
+wait 350
+key 40 180
+wait 1800
+# Press Return on save slot -> "Load selected save game? OK / [No]" -> Up (82) selects OK -> Return (40)
+key 40 180
+wait 800
+key 82 120
+wait 300
+key 40 180
+wait 7500
+shot 01_field_idle.bmp
+stats field_175hz
+# Run forward (W = scancode 26) for 1.5s at 175 Hz
+key 26 1500
+shot 02_after_run_175hz.bmp
+# Switch to 30 FPS and run back (S = scancode 22) for 1.5s
+fps 0
+wait 400
+key 22 1500
+shot 03_after_run_30fps.bmp
+stats field_30fps
+exit
