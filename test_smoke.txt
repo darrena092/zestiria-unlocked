@@ -1,4 +1,5 @@
 # Headless smoke test: verify intro video, title screen, and 30/60/175 Hz pacing
+autopad 0
 wait 8000
 shot 01_intro.bmp
 stats intro

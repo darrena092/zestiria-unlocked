@@ -23,7 +23,7 @@ typedef struct {
     /* [Framerate] */
     TzFpsMode fps_mode;          /* Default: TZ_FPS_30 (faithful) */
     int variable_fps_cap;        /* 0 = auto-detect monitor refresh (e.g. 175 Hz), >0 = explicit cap */
-    int cutscene_fps;            /* Default: 30 (0 = match gameplay) */
+    int cutscene_fps;            /* Default: 0 (match gameplay FPS), >0 = cap during cutscenes */
     TzVsyncMode vsync_mode;      /* auto / off / on */
     bool fix_high_fps_logic;     /* x87 float-timestep + Bresenham 60Hz + idiv velocity fix */
 
@@ -37,6 +37,7 @@ typedef struct {
     bool cutscene_pillarbox;     /* Auto 16:9 pillarbox during in-engine cutscenes */
     bool movie_pillarbox;        /* Auto 16:9 pillarbox during Bink FMVs */
     bool menu_pillarbox;         /* Black out 16:9 side bars on non-ultrawide menus/title screen */
+    int  pillarbox_transition_ms; /* Duration of the animated bar roll-in/out (0 = instant) */
 
     /* [Enhancements] */
     int shadow_scale;            /* 1 = stock, 2 = 2x (up to 4096), 4 = 4x */
@@ -45,10 +46,18 @@ typedef struct {
     bool auto_hide_cursor;       /* Hide cursor on idle/controller */
     bool skip_splash;            /* Skip TOZSplash.bmp startup popup */
 
+    /* [Controller] */
+    bool dualsense_enabled;      /* Native DualSense input mapping + rumble via HID */
+    int  dualsense_slot;         /* XInput user index the DualSense occupies (default 0) */
+    bool touchpad_as_back;       /* Map DualSense touchpad click to Back */
+    bool auto_select_controller; /* Keyboard -> controller scheme when a pad appears */
+    bool debug_input;            /* Log DualSense button/stick changes to tz_patch.log */
+    int  dualsense_glyphs;       /* Prompts: 0 = follow active controller, 1 = Xbox, 2 = PlayStation */
+
     /* [General] */
     bool enable_hotkeys;         /* F9: FPS mode, F10: HUD mode, F11: Cutscene pillarbox */
     bool log_to_file;            /* Write tz_patch.log */
-    bool dump_options_lua;       /* Diagnostic: dump Options Lua scripts if detected */
+    bool dump_textures;          /* Diagnostic: log textures, save UI ones to tz_dump */
 } TzConfig;
 
 extern TzConfig g_cfg;

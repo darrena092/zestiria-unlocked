@@ -1,0 +1,20 @@
+# AutoSelectController: no padmode here, so pads only work if the patch selects the controller scheme
+autopad 1
+wait 9500
+pad A 150
+wait 2500
+pad START 180
+wait 600
+pad A 180
+wait 2500
+pad A 180
+wait 1800
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad A 180
+wait 1500
+shot autopad_controls.bmp
+stats end
+exit

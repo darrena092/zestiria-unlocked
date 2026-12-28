@@ -7,6 +7,9 @@
 void autotest_init(void);
 bool autotest_is_active(void);
 
+/* Where screenshots go (no trailing backslash) */
+const char *autotest_out_dir(void);
+
 /* Called once per frame inside IDirect3DDevice9::Present */
 void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h);
 

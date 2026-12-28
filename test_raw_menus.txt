@@ -1,4 +1,5 @@
 # Capture raw 21:9 (MenuPillarbox=0) screenshots of in-game Pause, Controls, Camp Menu (E), Area Map (M)
+autopad 0
 fps 2
 menupillar 0
 wait 9500

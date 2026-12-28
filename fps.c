@@ -8,6 +8,9 @@
  *  - 0x0094e427 (Bullet Physics): clamps fixedTimeStep >= [0x00d562d8] (only 1 xref).
  *  - 0x00990f40 (render-thread limiter before Present) & 0x00992f30 (main-thread limiter):
  *    both hardcode `/ 60` (push 0x3c).
+ *  - 0x0217b464/0x0217b468 double as the vsync interval: per-frame code at 0x00a50b1d copies them
+ *    (via the config struct pointer at 0x02130090) into the present-interval globals, and the vtable
+ *    getters 0x00a23f70/80 were only called by the calcFrameTime we replace.
  *  - 0x0217b468 (integer timestep): 122 references in .text:
  *      * 96 are 6-byte x87 memory ops (fild/fisub/fimul/fiadd) -> exact 6-byte swap to float!
  *      * 5 are 6-byte idiv [0x0217b468] velocity calculations -> SSE2 duration scaler!
@@ -36,7 +39,6 @@ static volatile float    *g_phys_ft         = NULL; /* 0x00d562d8 */
 static volatile uint8_t  *g_in_cutscene     = NULL; /* 0x0213031c */
 static CRITICAL_SECTION  *g_timescale_cs    = NULL; /* 0x0213e940 */
 static volatile uintptr_t *g_timescale_end  = NULL; /* 0x0213e95c */
-static volatile int64_t  *g_last_present_qpc = NULL; /* 0x02130910 */
 static volatile int64_t  *g_main_wait_qpc   = NULL; /* 0x02130948 */
 
 /* Helper function inside main-thread limiter (0x00993260) */
@@ -53,9 +55,20 @@ float g_float_timestep = 2.0f;
  * so unpatched callers like 0x00566c27 (idiv ecx) can never divide by zero! */
 uint32_t g_bresenham_ticks = 2;
 
+/* Camera smooth-follow always runs exactly one lerp iteration per frame (see the
+ * hook_camera_follow scaling note). Kept as a redirectable DWORD so the two
+ * camera-lerp loop bounds can read a constant 1 instead of the 0/1 Bresenham value. */
+static uint32_t g_camera_lerp_ticks = 1;
+
+/* The integer step the stock 30 FPS game runs with, for code that wants a fixed window of
+ * "N stock frames" rather than a per-frame advance (0x0047dcd7). */
+static uint32_t g_stock_step = 2;
+
 static LARGE_INTEGER g_qpc_freq;
 static int64_t       g_last_frame_qpc = 0;
 static double        g_tick_accum     = 0.0;
+static double        g_ticks60        = 2.0; /* this frame's 60 Hz ticks and seconds, before timeScale */
+static double        g_frame_dt       = 1.0 / 30.0;
 static bool          g_timer_period_set = false;
 static TzFrameCallback g_frame_cb = NULL;
 
@@ -92,6 +105,26 @@ __attribute__((naked)) static void scale_duration_idiv_stub(void)
         "add $8, %%esp\n\t"
         "2:\n\t"
         "xor %%edx, %%edx\n\t"
+        "ret\n\t"
+        :
+        : [ft] "m" (g_float_timestep)
+    );
+}
+
+/* Flash movies played by the event UI (0x0057dbxx module) set their host frame rate once, when they
+ * are created, to 60 / timestep. That sampled one arbitrary frame (a loading hitch could make the movie
+ * run many times too fast). Give them a constant 60 Hz host and advance by real ticks instead. */
+static const float g_movie_host_step = 1.0f;
+
+/* Replaces `accum += movie_fps` (0x0079ebc0) with `accum += movie_fps * g_float_timestep`.
+ * On entry ESI = movie state (accumulator at +0x54), [EBP-4] = movie_fps. Touches no registers. */
+__attribute__((naked)) static void movie_accum_stub(void)
+{
+    __asm__ __volatile__(
+        "flds -4(%%ebp)\n\t"
+        "fmuls %[ft]\n\t"
+        "fadds 0x54(%%esi)\n\t"
+        "fstps 0x54(%%esi)\n\t"
         "ret\n\t"
         :
         : [ft] "m" (g_float_timestep)
@@ -142,6 +175,33 @@ void fps_set_frame_callback(TzFrameCallback cb)
     g_frame_cb = cb;
 }
 
+/* Live in-game timeScale (hitstop/pause/slow-mo): top of a stack protected by the game's CS */
+static float read_time_scale(void)
+{
+    float time_scale = 1.0f;
+    if (g_timescale_cs && g_timescale_end)
+    {
+        EnterCriticalSection(g_timescale_cs);
+        uintptr_t end_ptr = *g_timescale_end;
+        if (end_ptr > 0x10000u)
+            time_scale = *(const float *)(end_ptr - 4);
+        LeaveCriticalSection(g_timescale_cs);
+    }
+    return time_scale;
+}
+
+/* Publish the current frame's duration to the game's float frame-time globals */
+static void write_frame_time_globals(void)
+{
+    double time_scale = (double)read_time_scale();
+    float upd = (float)(g_ticks60 * time_scale);
+    *g_update_time1 = upd;
+    *g_update_time2 = upd;
+    *g_raw_ft       = (float)g_frame_dt;
+    *g_scaled_ft    = (float)(g_frame_dt * time_scale);
+    *g_phys_ft      = (float)g_frame_dt;
+}
+
 /*
  * Replacement for calcFrameTime (0x0094e720).
  * Preserves the game's live timeScale stack (hitstop/pause/slow-mo),
@@ -150,6 +210,14 @@ void fps_set_frame_callback(TzFrameCallback cb)
  */
 static void __cdecl hook_calc_frame_time(void)
 {
+    /* The event stage set-up (0x00565ccf) calls this a second time inside a frame, only to pick up
+     * a changed timeScale. Measuring there would cut the frame's delta to almost nothing. */
+    if ((uintptr_t)__builtin_return_address(0) == mem_rebase(0x00565cd4u))
+    {
+        write_frame_time_globals();
+        return;
+    }
+
     if (g_frame_cb)
         g_frame_cb();
 
@@ -162,39 +230,30 @@ static void __cdecl hook_calc_frame_time(void)
     if (target_fps <= 0)
         target_fps = 60;
 
-    double dt_sec;
-    if (g_last_frame_qpc == 0)
-    {
-        dt_sec = 1.0 / (double)target_fps;
-    }
-    else
-    {
-        dt_sec = (double)(now - g_last_frame_qpc) / (double)g_qpc_freq.QuadPart;
-    }
+    double freq = (double)g_qpc_freq.QuadPart;
+    double dt_sec = (g_last_frame_qpc == 0) ? 1.0 / (double)target_fps
+                                            : (double)(now - g_last_frame_qpc) / freq;
     g_last_frame_qpc = now;
 
-    /* Clamp delta to prevent div-by-zero or Alt-Tab/loading physics explosions */
+    /* Clamp delta to prevent div-by-zero or Alt-Tab/loading physics explosions.
+     * Time added to a very short frame is taken off the next one, so jitter cannot speed the game up. */
     if (dt_sec < (1.0 / 500.0))
+    {
+        double added = (1.0 / 500.0) - dt_sec;
+        if (added < 0.010)
+            g_last_frame_qpc += (int64_t)(added * freq);
         dt_sec = 1.0 / 500.0;
+    }
     if (dt_sec > (1.0 / 15.0))
         dt_sec = 1.0 / 15.0;
-
-    /* Read live in-game timeScale stack (protected by game's CS) */
-    float time_scale = 1.0f;
-    if (g_timescale_cs && g_timescale_end)
-    {
-        EnterCriticalSection(g_timescale_cs);
-        uintptr_t end_ptr = *g_timescale_end;
-        if (end_ptr > 0x10000u)
-            time_scale = *(const float *)(end_ptr - 4);
-        LeaveCriticalSection(g_timescale_cs);
-    }
 
     double ticks60;
     uint32_t safe_int_step; /* Always >= 1 for game's 0x0217b464 / 0x0217b468 */
     uint32_t accum_ticks;   /* Exact 60 Hz Bresenham ticks (may be 0 at >60 FPS) */
 
-    if ((in_cutscene && g_cfg.cutscene_fps == 30) || g_cfg.fps_mode == TZ_FPS_30)
+    bool stock_30 = (in_cutscene && g_cfg.cutscene_fps > 0) ? (g_cfg.cutscene_fps == 30)
+                                                            : (g_cfg.fps_mode == TZ_FPS_30);
+    if (stock_30)
     {
         /* Faithful stock 30 FPS mode */
         ticks60       = 2.0;
@@ -203,20 +262,10 @@ static void __cdecl hook_calc_frame_time(void)
         accum_ticks   = 2;
         g_tick_accum  = 0.0;
     }
-    else if (g_cfg.fps_mode == TZ_FPS_60)
-    {
-        /* Dynamic 60 FPS (scales cleanly on drops -> zero slow-motion!) */
-        ticks60 = dt_sec * 60.0;
-        if (ticks60 < 0.05) ticks60 = 0.05;
-        safe_int_step = 1;
-        accum_ticks   = 1;
-        g_tick_accum  = 0.0;
-    }
     else
     {
-        /* Variable / High Refresh (e.g. 175 Hz) */
+        /* 60 FPS and Variable: everything follows real elapsed time, so drops never slow the game */
         ticks60 = dt_sec * 60.0;
-        if (ticks60 < 0.05) ticks60 = 0.05;
         safe_int_step = 1;
 
         if (g_cfg.fix_high_fps_logic)
@@ -238,49 +287,48 @@ static void __cdecl hook_calc_frame_time(void)
     *g_timestep1 = safe_int_step;
     *g_timestep2 = safe_int_step;
 
-    float upd = (float)(ticks60 * (double)time_scale);
-    *g_update_time1 = upd;
-    *g_update_time2 = upd;
-    *g_raw_ft       = (float)dt_sec;
-    *g_scaled_ft    = (float)(dt_sec * (double)time_scale);
-    *g_phys_ft      = (float)dt_sec;
+    g_ticks60  = ticks60;
+    g_frame_dt = dt_sec;
+    write_frame_time_globals();
 }
 
 /*
  * Replacement for render-thread software limiter (0x00990f40), called right before Present().
- * Uses Sleep(1) for bulk wait + tight spin for the final ~1.8 ms for low-jitter pacing.
+ * Paces against an absolute deadline: a frame that comes out late shortens the next wait, so the
+ * average rate is the cap itself. Sleep(1) for the bulk of the wait, then a spin for the last ~1.8 ms.
  */
 static void __cdecl hook_render_frame_limiter(void)
 {
+    static int64_t s_deadline = 0;
+    static int64_t s_period   = 0;
+
     int target_fps = get_active_target_fps(fps_is_in_cutscene());
     if (target_fps <= 0)
         return;
 
-    int64_t last_qpc = g_last_present_qpc ? *g_last_present_qpc : 0;
-    if (last_qpc == 0)
-        return;
-
-    int64_t target_ticks = g_qpc_freq.QuadPart / target_fps;
-    int64_t spin_margin  = (g_qpc_freq.QuadPart * 18) / 10000; /* 1.8 ms */
+    int64_t period      = g_qpc_freq.QuadPart / target_fps;
+    int64_t spin_margin = (g_qpc_freq.QuadPart * 18) / 10000; /* 1.8 ms */
 
     LARGE_INTEGER now_li;
-    for (;;)
-    {
-        QueryPerformanceCounter(&now_li);
-        int64_t elapsed = now_li.QuadPart - last_qpc;
-        if (elapsed >= target_ticks)
-            break;
+    QueryPerformanceCounter(&now_li);
 
-        int64_t remaining = target_ticks - elapsed;
-        if (remaining > spin_margin)
-        {
-            Sleep(1);
-        }
-        else
-        {
-            SwitchToThread();
-        }
+    /* First frame, new cap, or more than a frame behind: start again from here instead of
+     * rushing out a burst of frames to catch up */
+    if (period != s_period || now_li.QuadPart - s_deadline > period)
+    {
+        s_period   = period;
+        s_deadline = now_li.QuadPart;
     }
+
+    while (now_li.QuadPart < s_deadline)
+    {
+        if (s_deadline - now_li.QuadPart > spin_margin)
+            Sleep(1);
+        else
+            SwitchToThread();
+        QueryPerformanceCounter(&now_li);
+    }
+    s_deadline += period;
 }
 
 /*
@@ -355,8 +403,117 @@ typedef struct {
 
 typedef void (__cdecl *PFN_LuaFParser)(void *L, TZ_LuaSParser *p);
 static PFN_LuaFParser g_orig_lua_fparser = NULL;
-static char          *g_wrapped_gfx_lua  = NULL;
-static size_t         g_wrapped_gfx_len  = 0;
+static char          *g_wrapped_lua      = NULL;
+static size_t         g_wrapped_len      = 0;
+
+/* Build Lua source that runs `head`, loads the original compiled chunk as _tz_orig, then runs `tail` */
+static bool build_wrapped_lua(const uint8_t *orig_luac, size_t orig_len, const char *head, const char *tail)
+{
+    static const char load_open[]  = "local _tz_orig = assert(loadstring(\"";
+    static const char load_close[] = "\"))\n";
+    size_t head_len = strlen(head), tail_len = strlen(tail);
+
+    size_t total = head_len + sizeof(load_open) + orig_len * 4 + sizeof(load_close) + tail_len + 1;
+    char *buf = (char *)HeapAlloc(GetProcessHeap(), 0, total);
+    if (!buf)
+        return false;
+
+    char *w = buf;
+    memcpy(w, head, head_len);
+    w += head_len;
+    memcpy(w, load_open, sizeof(load_open) - 1);
+    w += sizeof(load_open) - 1;
+
+    for (size_t i = 0; i < orig_len; i++)
+    {
+        unsigned v = orig_luac[i];
+        w[0] = '\\';
+        w[1] = (char)('0' + (v / 100));
+        w[2] = (char)('0' + ((v / 10) % 10));
+        w[3] = (char)('0' + (v % 10));
+        w += 4;
+    }
+
+    memcpy(w, load_close, sizeof(load_close) - 1);
+    w += sizeof(load_close) - 1;
+    memcpy(w, tail, tail_len);
+    w += tail_len;
+    *w = '\0';
+
+    if (g_wrapped_lua)
+        HeapFree(GetProcessHeap(), 0, g_wrapped_lua);
+    g_wrapped_lua = buf;
+    g_wrapped_len = (size_t)(w - buf);
+    return true;
+}
+
+/*
+ * Event scripts that count frames.
+ *
+ * Field events are Lua coroutines resumed once per frame, and these shared helpers wait or animate by
+ * counting coroutine.yield() calls, assuming the stock 30 FPS (one yield = 2 ticks). At 175 FPS a
+ * 1.5 s TO12Utility.WaitFrame(45) lasted 0.26 s, and scripted turns, fades and camera moves ran as
+ * many times too fast.
+ *
+ * The listed functions get an environment whose coroutine.yield() returns once 2 ticks (1/30 s) of real
+ * time have passed, carrying the remainder over per coroutine. At 30 FPS that is exactly one yield.
+ * Only functions that do nothing but count or step by frames are listed. Left alone: anything that
+ * polls button presses (a press lasts one frame, so it could be missed) and the Move_Pos_* walkers,
+ * which feed the character controller a velocity every frame.
+ */
+typedef struct {
+    const char *chunk;  /* Lua chunk name; also the global table its functions live in */
+    const char *funcs;  /* Lua list of function names, or NULL for the whole chunk */
+} FrameCountingScript;
+
+static const FrameCountingScript g_frame_scripts[] = {
+    { "TO12Utility",           "'WaitFrame'" },
+    { "MenuFunction",          "'Sleep'" },
+    { "TO12_PlayerCamControl", NULL },
+    { "TO12_PlayerControl",    "'Lookat_Vec','Lookat','Turn_Dir','Turn_Dir_Base3','Turn_Dir_Base2',"
+                               "'Object_Fade','WaitAnimationEnd'" },
+    { "TO12_NpcControl",       "'Turn_Dir_Nlmn'" },
+};
+
+static bool build_wrapped_frame_script(const FrameCountingScript *fs, const uint8_t *orig_luac, size_t orig_len)
+{
+    static const char head[] =
+        "if not rawget(_G, '_tz_env') then\n"
+        "  local raw, run = coroutine.yield, coroutine.running\n"
+        "  local acc = setmetatable({}, { __mode = 'k' })\n"
+        "  local function gate(...)\n"
+        "    local c = run()\n"
+        "    local a = c and acc[c] or 0\n"
+        "    repeat\n"
+        "      raw(...)\n"
+        "      a = a + TO12.GetFrameRealTime() * 60\n"
+        "    until a > 1.98\n"
+        "    a = a - 2\n"
+        "    if a > 2 then a = 2 end\n"
+        "    if c then acc[c] = a end\n"
+        "  end\n"
+        "  rawset(_G, '_tz_env', setmetatable(\n"
+        "    { coroutine = setmetatable({ yield = gate }, { __index = coroutine }) },\n"
+        "    { __index = _G, __newindex = _G }))\n"
+        "end\n";
+
+    char tail[512];
+    int n;
+    if (fs->funcs)
+        n = snprintf(tail, sizeof(tail),
+                     "_tz_orig()\n"
+                     "for _, n in ipairs({ %s }) do\n"
+                     "  local f = %s[n]\n"
+                     "  if type(f) == 'function' then setfenv(f, _tz_env) end\n"
+                     "end\n",
+                     fs->funcs, fs->chunk);
+    else
+        n = snprintf(tail, sizeof(tail), "setfenv(_tz_orig, _tz_env)\n_tz_orig()\n");
+    if (n <= 0 || (size_t)n >= sizeof(tail))
+        return false;
+
+    return build_wrapped_lua(orig_luac, orig_len, head, tail);
+}
 
 static bool build_wrapped_gfx_common_lua(const uint8_t *orig_luac, size_t orig_len)
 {
@@ -375,7 +532,6 @@ static bool build_wrapped_gfx_common_lua(const uint8_t *orig_luac, size_t orig_l
         snprintf(var_label, sizeof(var_label), "Variable (Uncapped)");
 
     static const char tail_fmt[] =
-        "\"))\n"
         "_tz_orig()\n"
         "if MenuGraphicsSettingsCommon and MenuGraphicsSettingsCommon.new then\n"
         "  local _orig_new = MenuGraphicsSettingsCommon.new\n"
@@ -384,6 +540,9 @@ static bool build_wrapped_gfx_common_lua(const uint8_t *orig_luac, size_t orig_l
         "    local _pord = o.GetParameterOrderDefine\n"
         "    o.GetParameterOrderDefine = function(self)\n"
         "      local t = _pord(self)\n"
+        "      for _, v in ipairs(t) do\n"
+        "        if v == \"FRAMES_PER_SECOND\" then return t end\n"
+        "      end\n"
         "      table.insert(t, 3, \"FRAMES_PER_SECOND\")\n"
         "      return t\n"
         "    end\n"
@@ -424,47 +583,19 @@ static bool build_wrapped_gfx_common_lua(const uint8_t *orig_luac, size_t orig_l
         "    local _pexp = o.GetParameterExplanationDefine\n"
         "    o.GetParameterExplanationDefine = function(self)\n"
         "      local t = _pexp(self)\n"
-        "      t.FRAMES_PER_SECOND = \"Choose gameplay framerate target. Cutscenes stay at 30 FPS for accurate timing.\"\n"
+        "      t.FRAMES_PER_SECOND = \"Choose gameplay framerate target. Cutscenes follow gameplay FPS by default.\"\n"
         "      return t\n"
         "    end\n"
         "    return o\n"
         "  end\n"
         "end\n";
 
-    static const char head[] = "local _tz_orig = assert(loadstring(\"";
-    char tail[2048];
+    char tail[3072];
     int tail_len = snprintf(tail, sizeof(tail), tail_fmt, var_label);
     if (tail_len <= 0 || (size_t)tail_len >= sizeof(tail))
         return false;
 
-    size_t total = (sizeof(head) - 1) + orig_len * 4 + (size_t)tail_len + 1;
-    char *buf = (char *)HeapAlloc(GetProcessHeap(), 0, total);
-    if (!buf)
-        return false;
-
-    char *w = buf;
-    memcpy(w, head, sizeof(head) - 1);
-    w += sizeof(head) - 1;
-
-    for (size_t i = 0; i < orig_len; i++)
-    {
-        unsigned v = orig_luac[i];
-        w[0] = '\\';
-        w[1] = (char)('0' + (v / 100));
-        w[2] = (char)('0' + ((v / 10) % 10));
-        w[3] = (char)('0' + (v % 10));
-        w += 4;
-    }
-
-    memcpy(w, tail, (size_t)tail_len);
-    w += tail_len;
-    *w = '\0';
-
-    if (g_wrapped_gfx_lua)
-        HeapFree(GetProcessHeap(), 0, g_wrapped_gfx_lua);
-    g_wrapped_gfx_lua = buf;
-    g_wrapped_gfx_len = (size_t)(w - buf);
-    return true;
+    return build_wrapped_lua(orig_luac, orig_len, "", tail);
 }
 
 static void __cdecl hook_lua_fparser(void *L, TZ_LuaSParser *p)
@@ -472,21 +603,74 @@ static void __cdecl hook_lua_fparser(void *L, TZ_LuaSParser *p)
     if (p && p->z && p->z->reader == (void *)mem_rebase(0x0085fe00u) && p->z->data && p->name)
     {
         TZ_LuaLoadS *ls = (TZ_LuaLoadS *)p->z->data;
-        if (ls->s && ls->size > 16 && ls->s[0] == 0x1B &&
-            strstr(p->name, "MenuGraphicsSettingsCommon") != NULL)
+        if (ls->s && ls->size > 16 && ls->s[0] == 0x1B)
         {
-            if (build_wrapped_gfx_common_lua((const uint8_t *)ls->s, ls->size))
+            const uint8_t *luac = (const uint8_t *)ls->s;
+            bool wrapped = false;
+
+            if (strstr(p->name, "MenuGraphicsSettingsCommon") != NULL)
             {
-                ls->s    = g_wrapped_gfx_lua;
-                ls->size = g_wrapped_gfx_len;
+                wrapped = build_wrapped_gfx_common_lua(luac, ls->size);
+                if (wrapped)
+                    tz_log("fps: injected native Framerate option into MenuGraphicsSettingsCommon (%u bytes)",
+                           (unsigned)g_wrapped_len);
+            }
+            else if (g_cfg.fix_high_fps_logic)
+            {
+                for (size_t k = 0; k < sizeof(g_frame_scripts) / sizeof(g_frame_scripts[0]); k++)
+                {
+                    if (strcmp(p->name, g_frame_scripts[k].chunk) != 0)
+                        continue;
+                    wrapped = build_wrapped_frame_script(&g_frame_scripts[k], luac, ls->size);
+                    if (wrapped)
+                        tz_log("fps: made frame-counting script %s follow real time", p->name);
+                    break;
+                }
+            }
+
+            if (wrapped)
+            {
+                ls->s    = g_wrapped_lua;
+                ls->size = g_wrapped_len;
                 p->z->n  = 0;
                 p->z->p  = NULL;
-                tz_log("fps: injected native Framerate option into MenuGraphicsSettingsCommon (%u bytes)",
-                       (unsigned)g_wrapped_gfx_len);
             }
         }
     }
     g_orig_lua_fparser(L, p);
+}
+
+/*
+ * Camera smooth-follow (0x00634EF0): `void (obj*, float factor, uint8_t snap)`.
+ *
+ * The body loops `[0x0217b468]` times doing `pos += (target - pos) * factor`.
+ * At 30 FPS that is 2 iterations, 1 at 60 FPS. At >60 FPS the Bresenham
+ * accumulator made it alternate 0/1 iterations, so the camera froze every other
+ * frame and visibly stuttered the player position (the "blurred back-and-forth").
+ *
+ * Fix: force the loop to a single iteration (via g_camera_lerp_ticks == 1) and
+ * pre-scale `factor` to the exact equivalent of the fractional iteration count:
+ *     scaled = 1 - (1 - factor) ^ g_float_timestep
+ * which is exact at 30/60 FPS and smooth at high refresh.
+ */
+typedef void (__cdecl *PFN_CameraFollow)(void *obj, float factor, uint8_t snap);
+static PFN_CameraFollow g_orig_camera_follow = NULL;
+
+static void __cdecl hook_camera_follow(void *obj, float factor, uint8_t snap)
+{
+    float ft = g_float_timestep;
+    if (ft < 0.05f) ft = 0.05f;
+    if (ft > 4.0f)  ft = 4.0f;
+
+    float base = 1.0f - factor;
+    if (base < 0.0f) base = 0.0f;
+    if (base > 1.0f) base = 1.0f;
+
+    float scaled = 1.0f - powf(base, ft);
+    if (scaled < 0.0f) scaled = 0.0f;
+    if (scaled > 1.0f) scaled = 1.0f;
+
+    g_orig_camera_follow(obj, scaled, snap);
 }
 
 /*
@@ -569,21 +753,45 @@ static void patch_high_fps_timestep_sites(uintptr_t timestep2_addr)
         0x005197f2u, /* add eax, [ticks] */
         0x005080c2u, /* timer += ticks */
         0x0045e927u, /* timer += ticks */
+        0x004a6e24u, /* battle gauge recovery (0x004a0d20): gauge += rate * ticks, elapsed += ticks */
+        0x0047dcd8u, /* battle hit check: ignore hits in the last 2 stock frames of an animation */
         0x00634f35u, /* camera lerp loop cmp [ticks], edi */
         0x00635168u, /* camera lerp loop cmp edi, [ticks] */
     };
     uint32_t accum_u32 = (uint32_t)(uintptr_t)&g_bresenham_ticks;
+    uint32_t lerp_u32  = (uint32_t)(uintptr_t)&g_camera_lerp_ticks;
+    uint32_t stock_u32 = (uint32_t)(uintptr_t)&g_stock_step;
     int count_accum = 0;
     for (size_t k = 0; k < sizeof(accum_operand_vas) / sizeof(accum_operand_vas[0]); k++)
     {
+        bool is_camera = (accum_operand_vas[k] == 0x00634f35u ||
+                          accum_operand_vas[k] == 0x00635168u);
+        bool is_window = (accum_operand_vas[k] == 0x0047dcd8u);
         uint8_t *op_ptr = (uint8_t *)mem_rebase(accum_operand_vas[k]);
         uint32_t cur_imm = 0;
         memcpy(&cur_imm, op_ptr, 4);
         if (cur_imm == target_u32)
         {
-            if (mem_write(op_ptr, &accum_u32, 4, true))
+            const uint32_t *dst = is_camera ? &lerp_u32 : is_window ? &stock_u32 : &accum_u32;
+            if (mem_write(op_ptr, dst, 4, true))
                 count_accum++;
         }
+    }
+
+    /* Hook the camera smooth-follow so its single iteration per frame is scaled
+     * correctly (removes the high-FPS stutter the Bresenham loop caused). */
+    uint8_t *cam = (uint8_t *)mem_rebase(0x00634ef0u);
+    if (cam[0] == 0x55 && cam[1] == 0x8B && cam[2] == 0xEC &&
+        cam[3] == 0x83 && cam[4] == 0xE4 && cam[5] == 0xF8)
+    {
+        g_orig_camera_follow = (PFN_CameraFollow)mem_hook_trampoline(
+            cam, 6, (void *)(uintptr_t)hook_camera_follow
+        );
+        tz_log("fps: hooked camera smooth-follow at 0x00634EF0 for continuous high-FPS lerp");
+    }
+    else
+    {
+        tz_log("fps: WARNING - camera smooth-follow prologue mismatch, skipping hook");
     }
 
     tz_log("fps: high-FPS logic patches applied: fild=%d fisub=%d fimul=%d fiadd=%d idiv=%d accum=%d",
@@ -604,6 +812,25 @@ static void patch_high_fps_timestep_sites(uintptr_t timestep2_addr)
         mem_write(sf_mov + 1, &float_u32, 4, true);
         mem_write(sf_fild, fld_op, 3, true);
         tz_log("fps: fixed Scaleform menu animation timing at 0x0061B552");
+    }
+
+    /* Event-UI flash movies: constant 60 Hz host rate, advanced by real ticks (both sites or neither) */
+    uint8_t *mv_rate  = (uint8_t *)mem_rebase(0x0057dca0u);
+    uint8_t *mv_accum = (uint8_t *)mem_rebase(0x0079ebc0u);
+    static const uint8_t mv_accum_orig[9] = { 0xD9, 0x46, 0x54, 0xD8, 0x45, 0xFC, 0xD9, 0x5E, 0x54 };
+    uint32_t mv_imm = 0;
+    memcpy(&mv_imm, mv_rate + 2, 4);
+    if (mv_rate[0] == 0xD9 && mv_rate[1] == 0x05 && mv_imm == float_u32 &&
+        memcmp(mv_accum, mv_accum_orig, sizeof(mv_accum_orig)) == 0)
+    {
+        uint32_t host_u32 = (uint32_t)(uintptr_t)&g_movie_host_step;
+        if (mem_install_call(mv_accum, (void *)(uintptr_t)movie_accum_stub, sizeof(mv_accum_orig)))
+            mem_write(mv_rate + 2, &host_u32, 4, true);
+        tz_log("fps: fixed event flash movie rate at 0x0057DCA0 / 0x0079EBC0");
+    }
+    else
+    {
+        tz_log("fps: WARNING - event flash movie sites mismatch, skipping");
     }
 
     /* Fix CCharacterController::updateAction hardcoded 1/30.0f (0x00d97fa8)
@@ -668,7 +895,6 @@ bool fps_init(void)
     g_raw_ft          = (volatile float    *)mem_rebase(0x021308c4u);
     g_phys_ft         = (volatile float    *)mem_rebase(0x00d562d8u);
     g_in_cutscene     = (volatile uint8_t  *)mem_rebase(0x0213031cu);
-    g_last_present_qpc = (volatile int64_t *)mem_rebase(0x02130910u);
     g_main_wait_qpc   = (volatile int64_t  *)mem_rebase(0x02130948u);
 
     /* Unprotect .rdata float once (frameTimePhys has 1 xref in Bullet Physics) */

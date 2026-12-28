@@ -1,4 +1,5 @@
 # Load Darren's save into live field gameplay to inspect minimap & test running at 30 vs 175 Hz
+autopad 0
 wait 9500
 # Confirm audio language (English): Return (40)
 key 40 150

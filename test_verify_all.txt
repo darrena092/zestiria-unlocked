@@ -1,4 +1,5 @@
 # Full automated verification: Graphics Settings (175 Hz label), Top-Left Minimap, Running, & Area Transition
+autopad 0
 wait 9500
 # Confirm English audio
 key 40 150

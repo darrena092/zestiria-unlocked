@@ -12,6 +12,7 @@
  *      * EndScene (slot 42): solid black pillarbox bar clears (with full viewport & scissor disabled)
  *      * Clear (slot 43): ensure full-screen clears aren't clipped to narrowed cutscene viewport
  *      * SetViewport (slot 47) & SetScissorRect (slot 75): 16:9 cutscene pillarbox ONLY on backbuffer
+ *      * SetTexture (slot 65): PlayStation button prompts (glyphs.c)
  *      * SetSamplerState (slot 69): forced 16x Anisotropic Filtering (skipped during Bink movies)
  *  - bink2w32.dll: _BinkOpen@8 / _BinkClose@4 for pre-rendered movie detection
  */
@@ -19,7 +20,9 @@
 #include "autotest.h"
 #include "config.h"
 #include "fps.h"
+#include "glyphs.h"
 #include "memory.h"
+#include "pad_scheme.h"
 
 #include <math.h>
 #include <string.h>
@@ -74,6 +77,7 @@ typedef HRESULT (STDMETHODCALLTYPE *PFN_D3D9_Reset)(void *dev, TZ_D3DPRESENT_PAR
 typedef HRESULT (STDMETHODCALLTYPE *PFN_D3D9_Present)(void *dev, const RECT *src, const RECT *dst, HWND wnd, const RGNDATA *rgn);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_D3D9_GetBackBuffer)(void *dev, UINT swapChain, UINT idx, DWORD type, void **ppSurface);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_D3D9_GetRenderTarget)(void *dev, DWORD idx, void **ppSurface);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_D3D9_SetTexture)(void *dev, DWORD stage, void *tex);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_D3D9_EndScene)(void *dev);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_D3D9_Clear)(void *dev, DWORD count, const TZ_D3DRECT *rects, DWORD flags, DWORD color, float z, DWORD stencil);
 typedef HRESULT (STDMETHODCALLTYPE *PFN_D3D9_SetViewport)(void *dev, const TZ_D3DVIEWPORT9 *vp);
@@ -99,6 +103,7 @@ static PFN_RenderNaviMap         g_orig_render_navimap = NULL;
 static PFN_D3D9_Reset            g_orig_reset       = NULL;
 static PFN_D3D9_Present          g_orig_present     = NULL;
 static PFN_D3D9_EndScene         g_orig_end_scene   = NULL;
+static PFN_D3D9_SetTexture       g_orig_set_tex     = NULL;
 static PFN_D3D9_Clear            g_orig_clear       = NULL;
 static PFN_D3D9_SetViewport      g_orig_set_vp      = NULL;
 static PFN_D3D9_SetSamplerState  g_orig_set_samp    = NULL;
@@ -168,6 +173,34 @@ static volatile LONG g_active_bink_movies = 0;
 static bool          g_d3d_hooked         = false;
 static bool          g_bink_hooked        = false;
 
+/* --- Animated 16:9 pillarbox transition (bars roll in/out gradually) --- */
+static float          g_pb_cutscene = 0.0f; /* eased cutscene pillarbox progress (drives FOV/viewport/ortho) */
+static float          g_pb_bars     = 0.0f; /* eased bar-blackout progress (cutscene/movie/menu) */
+static int64_t        g_pb_last_qpc = 0;
+static LARGE_INTEGER  g_pb_freq = { { 0, 0 } };
+
+static float smoothstep01(float t)
+{
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static float ease_toward(float cur, float target, double dt_sec)
+{
+    int ms = g_cfg.pillarbox_transition_ms;
+    if (ms <= 0)
+        return target;
+    double speed = 1.0 / ((double)ms / 1000.0);
+    double diff  = (double)target - (double)cur;
+    if (diff == 0.0)
+        return cur;
+    double step = speed * dt_sec;
+    if (fabs(diff) <= step)
+        return target;
+    return cur + (float)((diff > 0.0 ? 1.0 : -1.0) * step);
+}
+
 /* Auto-hide cursor state */
 static POINT  g_last_cursor_pos = { -1, -1 };
 static DWORD  g_last_cursor_move_tick = 0;
@@ -177,6 +210,14 @@ static bool   g_cursor_hidden = false;
 static bool g_key_f9_down  = false;
 static bool g_key_f10_down = false;
 static bool g_key_f11_down = false;
+
+/* False when the target is narrower than 16:9 (16:10, Steam Deck). The patch has no layout
+ * for those shapes, so the game's own choice of resolution is kept there. */
+static bool should_force_resolution(void)
+{
+    return g_cfg.ultrawide_enabled && g_cfg.width > 0 && g_cfg.height > 0 &&
+           (float)g_cfg.width / (float)g_cfg.height >= ASPECT_16_9 - 0.02f;
+}
 
 static float get_active_aspect(uint32_t *out_w, uint32_t *out_h)
 {
@@ -244,6 +285,55 @@ bool ultrawide_is_menu_pillarbox_active(void)
         return true;
 
     return false;
+}
+
+/*
+ * Advance the animated pillarbox progress values once per frame.
+ * g_pb_cutscene eases toward the in-engine-cutscene state (perspective/viewport),
+ * while g_pb_bars eases toward any bar-blackout cause (cutscene/movie/menu).
+ */
+static void update_pillarbox_transitions(void)
+{
+    if (!g_cfg.ultrawide_enabled)
+    {
+        g_pb_cutscene = 0.0f;
+        g_pb_bars     = 0.0f;
+        g_pb_last_qpc = 0;
+        return;
+    }
+
+    if (g_pb_freq.QuadPart == 0)
+    {
+        QueryPerformanceFrequency(&g_pb_freq);
+        if (g_pb_freq.QuadPart == 0)
+            g_pb_freq.QuadPart = 10000000;
+    }
+
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+
+    float target_cut = ultrawide_is_pillarbox_active() ? 1.0f : 0.0f;
+    bool  bars = ultrawide_is_pillarbox_active() ||
+                 (g_cfg.movie_pillarbox && is_bink_movie_active()) ||
+                 ultrawide_is_menu_pillarbox_active();
+    float target_bars = bars ? 1.0f : 0.0f;
+
+    if (g_pb_last_qpc == 0)
+    {
+        /* First update: snap so boot/load screens don't visibly sweep in. */
+        g_pb_cutscene = target_cut;
+        g_pb_bars     = target_bars;
+        g_pb_last_qpc = now.QuadPart;
+        return;
+    }
+
+    double dt = (double)(now.QuadPart - g_pb_last_qpc) / (double)g_pb_freq.QuadPart;
+    g_pb_last_qpc = now.QuadPart;
+    if (dt < 0.0) dt = 0.0;
+    if (dt > 0.1) dt = 0.1;
+
+    g_pb_cutscene = ease_toward(g_pb_cutscene, target_cut, dt);
+    g_pb_bars     = ease_toward(g_pb_bars,     target_bars, dt);
 }
 
 static void apply_ui_bounds_for_hud_mode(void)
@@ -314,20 +404,19 @@ static void __cdecl hook_matrix_perspective_fov(void *out, float fovY, float asp
         float actual_aspect = get_active_aspect(NULL, NULL);
         if (actual_aspect > ASPECT_16_9 + 0.02f)
         {
-            if (ultrawide_is_pillarbox_active() || (g_cfg.movie_pillarbox && is_bink_movie_active()))
+            /* Ease the projection from 21:9 back to 16:9, and the player's FOV multiplier back to
+             * the director's framing, as cutscene bars roll in. */
+            float p = smoothstep01(g_pb_cutscene);
+            if (p <= 0.0f && g_cfg.movie_pillarbox && is_bink_movie_active())
+                p = 1.0f;
+
+            aspect = ASPECT_16_9 + (actual_aspect - ASPECT_16_9) * (1.0f - p);
+            float mult = 1.0f + (g_cfg.fov_multiplier - 1.0f) * (1.0f - p);
+            if (mult != 1.0f)
             {
-                aspect = ASPECT_16_9;
-            }
-            else
-            {
-                aspect = actual_aspect;
-                if (g_cfg.fov_multiplier != 1.0f)
-                {
-                    float scaled_fov = fovY * g_cfg.fov_multiplier;
-                    if (scaled_fov < 0.1f) scaled_fov = 0.1f;
-                    if (scaled_fov > 2.6f) scaled_fov = 2.6f;
-                    fovY = scaled_fov;
-                }
+                fovY *= mult;
+                if (fovY < 0.1f) fovY = 0.1f;
+                if (fovY > 2.6f) fovY = 2.6f;
             }
         }
     }
@@ -344,7 +433,8 @@ static void __cdecl hook_matrix_perspective_fov(void *out, float fovY, float asp
  */
 static void __cdecl hook_matrix_ortho(void *out, float left, float right, float bottom, float top, float nearZ, float farZ)
 {
-    if (g_cfg.ultrawide_enabled && !ultrawide_is_pillarbox_active())
+    float p = g_cfg.ultrawide_enabled ? smoothstep01(g_pb_cutscene) : 0.0f;
+    if (p < 1.0f)
     {
         float actual_aspect = get_active_aspect(NULL, NULL);
         if (actual_aspect > ASPECT_16_9 + 0.02f)
@@ -356,9 +446,11 @@ static void __cdecl hook_matrix_ortho(void *out, float left, float right, float 
                 float ortho_aspect = w / h;
                 if (fabsf(w - 1280.0f) < 4.0f && fabsf(h - 720.0f) < 4.0f && fabsf(ortho_aspect - ASPECT_16_9) < 0.05f)
                 {
+                    /* Ease 2D ortho (HUD/subtitles) back to 16:9 alongside the world. */
                     float ratio = actual_aspect / ASPECT_16_9;
+                    float eff_ratio = 1.0f + (ratio - 1.0f) * (1.0f - p);
                     float mid   = 0.5f * (left + right);
-                    float half  = 0.5f * (right - left) * ratio;
+                    float half  = 0.5f * (right - left) * eff_ratio;
                     left  = mid - half;
                     right = mid + half;
                 }
@@ -402,7 +494,7 @@ static void __stdcall hook_render_navimap(void *navi_map, void *params)
 
 static void enforce_display_globals(void)
 {
-    if (g_cfg.ultrawide_enabled && g_res_x_ptr && g_res_y_ptr)
+    if (should_force_resolution() && g_res_x_ptr && g_res_y_ptr)
     {
         *g_res_x_ptr = (uint32_t)g_cfg.width;
         *g_res_y_ptr = (uint32_t)g_cfg.height;
@@ -514,20 +606,28 @@ static bool is_rendering_to_backbuffer(void *dev)
     return match;
 }
 
-static void compute_pillarbox_rect(uint32_t bb_w, uint32_t bb_h, uint32_t *out_x, uint32_t *out_w)
+static void compute_pillarbox_rect(uint32_t bb_w, uint32_t bb_h, float progress, uint32_t *out_x, uint32_t *out_w)
 {
     uint32_t target_w = (uint32_t)((float)bb_h * ASPECT_16_9 + 0.5f);
     if (target_w > bb_w)
         target_w = bb_w;
-    *out_w = target_w;
-    *out_x = (bb_w - target_w) / 2;
+
+    /* Interpolate content width between full-screen and 16:9, snapped to an even
+     * pixel count so the two side bars stay symmetric and never shimmer. */
+    uint32_t w = (uint32_t)((float)bb_w + ((float)target_w - (float)bb_w) * progress + 0.5f);
+    w &= ~1u;
+    if (w < target_w) w = target_w;
+    if (w > bb_w)     w = bb_w;
+
+    *out_w = w;
+    *out_x = (bb_w - w) / 2;
 }
 
 static HRESULT STDMETHODCALLTYPE hook_d3d9_reset(void *dev, TZ_D3DPRESENT_PARAMETERS *pp)
 {
     if (pp)
     {
-        if (g_cfg.ultrawide_enabled && g_cfg.width > 0 && g_cfg.height > 0)
+        if (should_force_resolution())
         {
             pp->BackBufferWidth  = (UINT)g_cfg.width;
             pp->BackBufferHeight = (UINT)g_cfg.height;
@@ -556,7 +656,7 @@ static HRESULT STDMETHODCALLTYPE hook_d3d9_clear(
 {
     /* When clearing the entire backbuffer during cutscene pillarboxing, temporarily expand
      * the viewport to full screen so D3D9 doesn't clip the clear and leave flickering bars! */
-    if (count == 0 && rects == NULL && ultrawide_is_pillarbox_active() && is_rendering_to_backbuffer(dev))
+    if (count == 0 && rects == NULL && smoothstep01(g_pb_cutscene) > 0.0f && is_rendering_to_backbuffer(dev))
     {
         void **vt = *(void ***)dev;
         PFN_D3D9_GetViewport    fn_get_vp = (PFN_D3D9_GetViewport)(uintptr_t)vt[48];
@@ -591,15 +691,13 @@ static HRESULT STDMETHODCALLTYPE hook_d3d9_end_scene(void *dev)
 {
     /* Clear left & right pillarbox strips to solid black INSIDE BeginScene/EndScene
      * with full-screen viewport & scissor disabled so D3D9 never clips the bar clears! */
-    if ((ultrawide_is_pillarbox_active() ||
-         (g_cfg.movie_pillarbox && is_bink_movie_active()) ||
-         ultrawide_is_menu_pillarbox_active()) &&
+    if (smoothstep01(g_pb_bars) > 0.0f &&
         is_rendering_to_backbuffer(dev))
     {
         uint32_t bb_w = 0, bb_h = 0;
         get_active_aspect(&bb_w, &bb_h);
         uint32_t px = 0, pw = bb_w;
-        compute_pillarbox_rect(bb_w, bb_h, &px, &pw);
+        compute_pillarbox_rect(bb_w, bb_h, smoothstep01(g_pb_bars), &px, &pw);
         if (px > 0)
         {
             void **vt = *(void ***)dev;
@@ -637,7 +735,7 @@ static HRESULT STDMETHODCALLTYPE hook_d3d9_set_viewport(void *dev, const TZ_D3DV
 {
     /* ONLY pillarbox full-screen backbuffer viewports during 3D cutscenes!
      * Never narrow offscreen render targets (prevents double-squashing). */
-    if (vp && ultrawide_is_pillarbox_active() && is_rendering_to_backbuffer(dev))
+    if (vp && smoothstep01(g_pb_cutscene) > 0.0f && is_rendering_to_backbuffer(dev))
     {
         uint32_t bb_w = 0, bb_h = 0;
         get_active_aspect(&bb_w, &bb_h);
@@ -646,7 +744,7 @@ static HRESULT STDMETHODCALLTYPE hook_d3d9_set_viewport(void *dev, const TZ_D3DV
         {
             TZ_D3DVIEWPORT9 fixed = *vp;
             uint32_t px = 0, pw = bb_w;
-            compute_pillarbox_rect(bb_w, bb_h, &px, &pw);
+            compute_pillarbox_rect(bb_w, bb_h, smoothstep01(g_pb_cutscene), &px, &pw);
             fixed.X     = px;
             fixed.Width = pw;
             return g_orig_set_vp(dev, &fixed);
@@ -657,7 +755,7 @@ static HRESULT STDMETHODCALLTYPE hook_d3d9_set_viewport(void *dev, const TZ_D3DV
 
 static HRESULT STDMETHODCALLTYPE hook_d3d9_set_scissor_rect(void *dev, const RECT *rect)
 {
-    if (rect && ultrawide_is_pillarbox_active() && is_rendering_to_backbuffer(dev))
+    if (rect && smoothstep01(g_pb_cutscene) > 0.0f && is_rendering_to_backbuffer(dev))
     {
         uint32_t bb_w = 0, bb_h = 0;
         get_active_aspect(&bb_w, &bb_h);
@@ -666,7 +764,7 @@ static HRESULT STDMETHODCALLTYPE hook_d3d9_set_scissor_rect(void *dev, const REC
             (uint32_t)(rect->bottom - rect->top) >= bb_h - 4)
         {
             uint32_t px = 0, pw = bb_w;
-            compute_pillarbox_rect(bb_w, bb_h, &px, &pw);
+            compute_pillarbox_rect(bb_w, bb_h, smoothstep01(g_pb_cutscene), &px, &pw);
             RECT fixed = *rect;
             fixed.left  = (LONG)px;
             fixed.right = (LONG)(px + pw);
@@ -692,6 +790,18 @@ static HRESULT STDMETHODCALLTYPE hook_d3d9_set_sampler_state(void *dev, DWORD sa
     return g_orig_set_samp(dev, sampler, type, value);
 }
 
+static HRESULT STDMETHODCALLTYPE hook_d3d9_set_texture(void *dev, DWORD stage, void *tex)
+{
+    return g_orig_set_tex(dev, stage, glyphs_map_texture(tex));
+}
+
+static bool game_has_focus(void)
+{
+    DWORD pid = 0;
+    HWND fg = GetForegroundWindow();
+    return fg && GetWindowThreadProcessId(fg, &pid) && pid == GetCurrentProcessId();
+}
+
 static void poll_hotkeys_and_cursor(void)
 {
     if (g_cfg.enable_hotkeys)
@@ -700,12 +810,18 @@ static void poll_hotkeys_and_cursor(void)
         bool f10 = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
         bool f11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
 
-        if (f9 && !g_key_f9_down)
-            fps_cycle_mode();
-        if (f10 && !g_key_f10_down)
-            ultrawide_toggle_hud_mode();
-        if (f11 && !g_key_f11_down)
-            ultrawide_toggle_cutscene_pillarbox();
+        /* Key state is tracked without focus too, so a key held while switching to the
+         * game does not count as a new press */
+        if (((f9 && !g_key_f9_down) || (f10 && !g_key_f10_down) || (f11 && !g_key_f11_down)) &&
+            game_has_focus())
+        {
+            if (f9 && !g_key_f9_down)
+                fps_cycle_mode();
+            if (f10 && !g_key_f10_down)
+                ultrawide_toggle_hud_mode();
+            if (f11 && !g_key_f11_down)
+                ultrawide_toggle_cutscene_pillarbox();
+        }
 
         g_key_f9_down  = f9;
         g_key_f10_down = f10;
@@ -742,6 +858,7 @@ static HRESULT STDMETHODCALLTYPE hook_d3d9_present(void *dev, const RECT *src, c
     uint32_t bb_w = 0, bb_h = 0;
     get_active_aspect(&bb_w, &bb_h);
     autotest_on_present(dev, bb_w, bb_h);
+    glyphs_on_present();
     poll_hotkeys_and_cursor();
     return g_orig_present(dev, src, dst, wnd, rgn);
 }
@@ -774,6 +891,7 @@ static void try_hook_d3d9_device(void)
     patch_vtable_slot(vtable, 42, (void *)(uintptr_t)hook_d3d9_end_scene,        (void **)&g_orig_end_scene);
     patch_vtable_slot(vtable, 43, (void *)(uintptr_t)hook_d3d9_clear,            (void **)&g_orig_clear);
     patch_vtable_slot(vtable, 47, (void *)(uintptr_t)hook_d3d9_set_viewport,     (void **)&g_orig_set_vp);
+    patch_vtable_slot(vtable, 65, (void *)(uintptr_t)hook_d3d9_set_texture,      (void **)&g_orig_set_tex);
     patch_vtable_slot(vtable, 69, (void *)(uintptr_t)hook_d3d9_set_sampler_state,(void **)&g_orig_set_samp);
     patch_vtable_slot(vtable, 75, (void *)(uintptr_t)hook_d3d9_set_scissor_rect, (void **)&g_orig_set_scissor);
 
@@ -787,6 +905,9 @@ static void try_hook_d3d9_device(void)
 
 void ultrawide_on_frame(void)
 {
+    update_pillarbox_transitions();
+    glyphs_on_frame();
+    pad_scheme_on_frame();
     if (!g_d3d_hooked)
         try_hook_d3d9_device();
     if (!g_bink_hooked)
@@ -796,6 +917,7 @@ void ultrawide_on_frame(void)
 
 bool ultrawide_init(void)
 {
+    glyphs_init();
     g_d3d_device_ptr = (void    **)mem_rebase(0x01029468u);
     g_bb_width_ptr   = (uint32_t *)mem_rebase(0x01029424u);
     g_bb_height_ptr  = (uint32_t *)mem_rebase(0x01029420u);
@@ -862,6 +984,9 @@ bool ultrawide_init(void)
         tz_log("ultrawide: hooked ApplyGraphicsSettings at %p", apply_addr);
     }
 
+    if (g_cfg.ultrawide_enabled && !should_force_resolution())
+        tz_log("ultrawide: %dx%d is narrower than 16:9, keeping the game's own resolution",
+               g_cfg.width, g_cfg.height);
     enforce_display_globals();
 
     /* 4. Fix TO12::CCrossFade area-transition quad width (0x0063d78f):
@@ -875,7 +1000,7 @@ bool ultrawide_init(void)
         uint32_t sy_va = (uint32_t)mem_rebase(0x02131f18u);
         uint32_t cur_imm = 0;
         memcpy(&cur_imm, cf + 1, 4);
-        if (cf[0] == 0xA1 && cur_imm == sx_va && cf[5] == 0x89 && cf[6] == 0x47 && cf[7] == 0x3C)
+        if (should_force_resolution() && cf[0] == 0xA1 && cur_imm == sx_va && cf[5] == 0x89 && cf[6] == 0x47 && cf[7] == 0x3C)
         {
             if (mem_write(cf + 1, &sy_va, 4, true))
                 tz_log("ultrawide: fixed CCrossFade full-width transition scaling at 0x0063D78F");

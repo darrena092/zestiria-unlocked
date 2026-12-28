@@ -1,0 +1,74 @@
+# Drive the game in controller mode through screens that show button prompts.
+# With DumpTextures = 1 in tz_patch.ini, UI textures are saved to test_shots/tz_dump.
+padmode 1
+wait 9500
+pad A 150
+wait 2500
+pad START 180
+wait 600
+pad A 180
+wait 2500
+pad A 180
+wait 1800
+shot d01_titlemenu.bmp
+# Title menu, cursor starts on New Game or Continue
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad A 180
+wait 1500
+shot d02_settings.bmp
+pad B 180
+wait 1200
+shot d03_cursor.bmp
+pad UP 120
+wait 300
+pad A 180
+wait 1500
+shot d04_controls.bmp
+pad B 180
+wait 1500
+shot d05_back.bmp
+pad UP 120
+wait 300
+pad A 180
+wait 1500
+shot d06_load.bmp
+pad A 180
+wait 800
+pad UP 120
+wait 300
+pad A 180
+wait 8000
+shot d07_field.bmp
+stats field
+pad Y 180
+wait 2000
+shot d08_menu.bmp
+stats y_menu
+pad B 180
+wait 2000
+pad START 180
+wait 1500
+shot d09_pause.bmp
+stats pause
+# Pause > Controls: the controller diagram
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad A 180
+wait 1500
+shot d10_diagram.bmp
+pad B 180
+wait 1000
+pad B 180
+wait 1500
+pad BACK 180
+wait 1500
+shot d11_back.bmp
+stats back
+exit

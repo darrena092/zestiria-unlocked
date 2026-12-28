@@ -1,4 +1,5 @@
 # Final verification: faithful 30 FPS default + area transition crossfade check
+autopad 0
 wait 9500
 # Confirm English audio
 key 40 150

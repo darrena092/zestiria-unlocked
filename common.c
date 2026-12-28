@@ -186,9 +186,10 @@ static LONG CALLBACK tz_crash_veh(PEXCEPTION_POINTERS ep)
             mod_off = (uintptr_t)addr - (uintptr_t)hmod;
         }
         CONTEXT *c = ep->ContextRecord;
-        tz_log("CRASH: code=0x%08lX eip=%p (%s + 0x%X) eax=0x%08lX ebx=0x%08lX ecx=0x%08lX edx=0x%08lX esi=0x%08lX edi=0x%08lX esp=0x%08lX ebp=0x%08lX",
+        tz_log("CRASH: code=0x%08lX eip=%p (%s + 0x%X) eax=0x%08lX ebx=0x%08lX ecx=0x%08lX edx=0x%08lX esi=0x%08lX edi=0x%08lX esp=0x%08lX ebp=0x%08lX tid=%lu",
                code, addr, mod_name, (unsigned)mod_off,
-               c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Esp, c->Ebp);
+               c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Esp, c->Ebp,
+               GetCurrentThreadId());
         if (g_log_file != INVALID_HANDLE_VALUE)
             FlushFileBuffers(g_log_file);
     }

@@ -1,0 +1,75 @@
+# New Game -> skip the opening movie -> first in-engine cutscene -> controls tutorial -> field.
+# Pick the configuration with PRELUDE and compare the FLAG/STATS lines between runs:
+#   TIMEOUT=130 PRELUDE=$'fps 2\ncutscenefps 30' ./run_test.sh test_cutscene.txt   (stock-speed reference)
+#   TIMEOUT=130 PRELUDE=$'fps 1\ncutscenefps 0'  ./run_test.sh test_cutscene.txt   (60 FPS)
+#   TIMEOUT=130 PRELUDE=$'fps 2\ncutscenefps 0'  ./run_test.sh test_cutscene.txt   (panel rate)
+# Cutscene: STATS[cut_start] to STATS[cut_end]. Never saves the game.
+padmode 1
+# Logos, then the audio language screen (flag 6 set, then clear)
+waitflag 6 1 30000
+waitflag 6 0 30000
+wait 1000
+pad A 150
+# Skip the intro movie (flag 33), then PRESS ANY KEY once the title has faded in
+waitflag 33 1 10000
+wait 1500
+pad START 180
+waitflag 33 0 100000
+waitflag 31 1 5000
+waitflag 31 0 10000
+wait 1500
+pad A 180
+wait 3000
+# New Game is above Continue; the first D-pad press after a screen change is ignored
+pad UP 120
+wait 300
+pad UP 120
+wait 500
+shot 00_new_game.bmp
+pad A 180
+wait 1500
+# Accept the options with START, "Start the game with these settings?" OK
+pad START 180
+wait 1500
+pad UP 120
+wait 300
+pad A 180
+# Opening movie (flag 33): pause, Skip, "Are you sure?" Yes
+waitflag 33 1 15000
+wait 3000
+pad START 180
+wait 1500
+pad DOWN 120
+wait 400
+pad A 180
+wait 1500
+pad UP 120
+wait 400
+pad A 180
+waitflag 33 0 130000
+# The event stage loads and fades in (flag 31 clears); the cutscene needs no input
+waitflag 31 1 5000
+waitflag 31 0 15000
+stats cut_start
+wait 6000
+shot 01_cut_06s.bmp
+wait 8000
+shot 02_cut_14s.bmp
+wait 8000
+shot 03_cut_22s.bmp
+stats cut_mid
+# The controls tutorial (flag 32) ends it
+waitflag 32 1 30000
+stats cut_end
+wait 1500
+# Close the tutorial: the event ends (flag 20 clears) and the bars roll out
+pad A 180
+waitflag 20 0 10000
+wait 150
+shot 04_bars_out_150ms.bmp
+wait 150
+shot 05_bars_out_300ms.bmp
+wait 1500
+shot 06_field.bmp
+stats field
+exit

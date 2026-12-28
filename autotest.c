@@ -11,6 +11,8 @@
 #include "fps.h"
 #include "ultrawide.h"
 #include "memory.h"
+#include "pad_scheme.h"
+#include "sdl_bridge.h"
 
 #include <xinput.h>
 #include <stdio.h>
@@ -68,6 +70,10 @@ typedef const uint8_t* (__cdecl *PFN_SDL_GetKeyboardState)(int *numkeys);
 typedef enum {
     CMD_WAIT,
     CMD_FPS,
+    CMD_CUTSCENEFPS,
+    CMD_FOV,
+    CMD_CUTPILLAR,
+    CMD_WAITFLAG,
     CMD_HUD,
     CMD_MENUPILLAR,
     CMD_KEY,
@@ -75,6 +81,8 @@ typedef enum {
     CMD_STICK,
     CMD_SHOT,
     CMD_STATS,
+    CMD_PADMODE,
+    CMD_GLYPHS,
     CMD_EXIT
 } CmdType;
 
@@ -111,11 +119,20 @@ static DWORD                    g_hold_until_tick = 0;
 
 /* Virtual Xbox 360 gamepad state (injected via our own xinput1_3.dll!) */
 static WORD                     g_pad_buttons = 0;
+static BYTE                     g_pad_lt = 0;
+static BYTE                     g_pad_rt = 0;
 static SHORT                    g_pad_lx = 0;
 static SHORT                    g_pad_ly = 0;
 static DWORD                    g_pad_until_tick = 0;
 static DWORD                    g_pad_packet = 1;
 static bool                     g_pad_busy = false;
+static bool                     g_force_pad_mode = false;
+
+/* Game-state flag array (0x02130308) and the 60 Hz tick clock the game keeps (site 0x0077c831) */
+#define GS_FLAG_COUNT 37
+static uint8_t  g_prev_flags[GS_FLAG_COUNT];
+static uint32_t g_frame_count = 0;
+static int64_t  g_clock_start_qpc = 0;
 
 /* FPS telemetry */
 static DWORD g_fps_window_start = 0;
@@ -144,7 +161,11 @@ static int scancode_to_sym(int sc)
     }
 }
 
-static WORD parse_pad_button(const char *s)
+/* Pseudo button bits for the analog triggers */
+#define PAD_LT 0x10000
+#define PAD_RT 0x20000
+
+static int parse_pad_button(const char *s)
 {
     if (strcmp(s, "A") == 0)     return XINPUT_GAMEPAD_A;
     if (strcmp(s, "B") == 0)     return XINPUT_GAMEPAD_B;
@@ -158,6 +179,10 @@ static WORD parse_pad_button(const char *s)
     if (strcmp(s, "RIGHT") == 0) return XINPUT_GAMEPAD_DPAD_RIGHT;
     if (strcmp(s, "LB") == 0)    return XINPUT_GAMEPAD_LEFT_SHOULDER;
     if (strcmp(s, "RB") == 0)    return XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    if (strcmp(s, "LS") == 0)    return XINPUT_GAMEPAD_LEFT_THUMB;
+    if (strcmp(s, "RS") == 0)    return XINPUT_GAMEPAD_RIGHT_THUMB;
+    if (strcmp(s, "LT") == 0)    return PAD_LT;
+    if (strcmp(s, "RT") == 0)    return PAD_RT;
     return 0;
 }
 
@@ -169,6 +194,8 @@ bool autotest_fill_xinput_state(DWORD user_index, void *p_xinput_state)
     memset(st, 0, sizeof(*st));
     st->dwPacketNumber = g_pad_packet;
     st->Gamepad.wButtons = g_pad_buttons;
+    st->Gamepad.bLeftTrigger = g_pad_lt;
+    st->Gamepad.bRightTrigger = g_pad_rt;
     st->Gamepad.sThumbLX = g_pad_lx;
     st->Gamepad.sThumbLY = g_pad_ly;
     return true;
@@ -218,23 +245,6 @@ static const uint8_t * __cdecl hook_sdl_get_kbd(int *numkeys)
     return g_merged_keys;
 }
 
-/* Hook an SDL2 dynapi entry (`A1 <slot_va> FF E0`: mov eax, [slot]; jmp eax) */
-static bool hook_sdl_dynapi(void *export_addr, void *hook_fn, void **out_orig)
-{
-    uint8_t *p = (uint8_t *)export_addr;
-    if (!p || p[0] != 0xA1 || p[5] != 0xFF || p[6] != 0xE0)
-        return false;
-
-    uint32_t slot_va = 0;
-    memcpy(&slot_va, p + 1, 4);
-    void **slot = (void **)(uintptr_t)slot_va;
-    if (!slot || !*slot)
-        return false;
-
-    *out_orig = *slot;
-    return mem_write(slot, &hook_fn, sizeof(void *), false);
-}
-
 static void try_hook_sdl(void)
 {
     if (g_sdl_hooked)
@@ -247,8 +257,8 @@ static void try_hook_sdl(void)
     void *p_poll = (void *)GetProcAddress(h_sdl, "SDL_PollEvent");
     void *p_kbd  = (void *)GetProcAddress(h_sdl, "SDL_GetKeyboardState");
 
-    bool ok1 = hook_sdl_dynapi(p_poll, (void *)(uintptr_t)hook_sdl_poll_event, (void **)&g_orig_sdl_poll);
-    bool ok2 = hook_sdl_dynapi(p_kbd,  (void *)(uintptr_t)hook_sdl_get_kbd,    (void **)&g_orig_sdl_kbd);
+    bool ok1 = sdl_hook_dynapi(p_poll, (void *)(uintptr_t)hook_sdl_poll_event, (void **)&g_orig_sdl_poll);
+    bool ok2 = sdl_hook_dynapi(p_kbd,  (void *)(uintptr_t)hook_sdl_get_kbd,    (void **)&g_orig_sdl_kbd);
     g_sdl_hooked = true;
     tz_log("autotest: hooked SDL2 dynapi (PollEvent=%d, GetKeyboardState=%d)", (int)ok1, (int)ok2);
 }
@@ -431,6 +441,24 @@ static void parse_script(const char *script_path)
                 {
                     c->type = CMD_FPS; c->arg1 = atoi(a1); g_num_cmds++;
                 }
+                else if (strcmp(op, "cutscenefps") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_CUTSCENEFPS; c->arg1 = atoi(a1); g_num_cmds++;
+                }
+                else if (strcmp(op, "fov") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_FOV; c->arg1 = atoi(a1); g_num_cmds++; /* percent */
+                }
+                else if (strcmp(op, "cutpillar") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_CUTPILLAR; c->arg1 = atoi(a1); g_num_cmds++;
+                }
+                else if (strcmp(op, "waitflag") == 0 && cnt >= 4)
+                {
+                    /* waitflag <index> <0|1> <timeout ms> */
+                    c->type = CMD_WAITFLAG; c->arg1 = atoi(a1); c->arg2 = atoi(a2); c->arg3 = atoi(a3);
+                    if (c->arg1 >= 0 && c->arg1 < GS_FLAG_COUNT) g_num_cmds++;
+                }
                 else if (strcmp(op, "hud") == 0 && cnt >= 2)
                 {
                     c->type = CMD_HUD; c->arg1 = (strcmp(a1, "centered") == 0) ? 1 : 0; g_num_cmds++;
@@ -445,7 +473,7 @@ static void parse_script(const char *script_path)
                 }
                 else if (strcmp(op, "pad") == 0 && cnt >= 2)
                 {
-                    c->type = CMD_PAD; c->arg1 = (int)parse_pad_button(a1); c->arg2 = (cnt >= 3) ? atoi(a2) : 150; g_num_cmds++;
+                    c->type = CMD_PAD; c->arg1 = parse_pad_button(a1); c->arg2 = (cnt >= 3) ? atoi(a2) : 150; g_num_cmds++;
                 }
                 else if (strcmp(op, "stick") == 0 && cnt >= 4)
                 {
@@ -462,6 +490,20 @@ static void parse_script(const char *script_path)
                     c->type = CMD_STATS;
                     snprintf(c->text, sizeof(c->text), "%s", cnt >= 2 ? a1 : "check");
                     g_num_cmds++;
+                }
+                else if (strcmp(op, "padmode") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_PADMODE; c->arg1 = atoi(a1); g_num_cmds++;
+                }
+                else if (strcmp(op, "autopad") == 0 && cnt >= 2)
+                {
+                    /* Applies to the whole run: the scheme is selected on the first frame.
+                     * Scripts that walk with the keyboard need it off. */
+                    g_cfg.auto_select_controller = atoi(a1) != 0;
+                }
+                else if (strcmp(op, "glyphs") == 0 && cnt >= 2)
+                {
+                    c->type = CMD_GLYPHS; c->arg1 = atoi(a1); g_num_cmds++;
                 }
                 else if (strcmp(op, "exit") == 0)
                 {
@@ -499,10 +541,48 @@ bool autotest_is_active(void)
     return g_active;
 }
 
+const char *autotest_out_dir(void)
+{
+    return g_out_dir;
+}
+
+static uint32_t script_clock_ms(void)
+{
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    if (g_clock_start_qpc == 0)
+        g_clock_start_qpc = now.QuadPart;
+    return (uint32_t)((now.QuadPart - g_clock_start_qpc) * 1000 / freq.QuadPart);
+}
+
+static uint32_t playtime_ticks(void)
+{
+    return *(volatile uint32_t *)mem_rebase(0x02130808u);
+}
+
+/* Log every game-state flag edge with the wall clock, the game's tick clock and the frame number,
+ * so segment durations and game-time/wall-time ratios can be compared between runs */
+static void log_flag_changes(void)
+{
+    volatile uint8_t *gs = (volatile uint8_t *)mem_rebase(0x02130308u);
+    for (int i = 0; i < GS_FLAG_COUNT; i++)
+    {
+        uint8_t v = gs[i];
+        if (v == g_prev_flags[i])
+            continue;
+        g_prev_flags[i] = v;
+        tz_log("autotest: FLAG %d=%d t=%u ticks=%u frame=%u",
+               i, (int)v, script_clock_ms(), playtime_ticks(), g_frame_count);
+    }
+}
+
 void autotest_on_frame(void)
 {
     if (!g_active)
         return;
+    g_frame_count++;
+    log_flag_changes();
     if (!g_sdl_hooked)
         try_hook_sdl();
 }
@@ -536,10 +616,17 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
     if (g_pad_busy && now >= g_pad_until_tick)
     {
         g_pad_buttons = 0;
+        g_pad_lt = g_pad_rt = 0;
         g_pad_lx = 0;
         g_pad_ly = 0;
         g_pad_packet++;
         g_pad_busy = false;
+    }
+
+    if (g_force_pad_mode)
+    {
+        /* The control scheme the player would pick in Settings, without touching TOZ.cfg */
+        pad_scheme_select_controller();
     }
 
     if (g_cur_cmd >= g_num_cmds)
@@ -559,6 +646,20 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
             fps_set_mode((TzFpsMode)c->arg1, false);
             g_cur_cmd++; g_cmd_started = false;
             return;
+        case CMD_CUTSCENEFPS:
+            g_cfg.cutscene_fps = c->arg1;
+            g_cur_cmd++; g_cmd_started = false;
+            return;
+        case CMD_FOV:
+            g_cfg.fov_multiplier = (float)c->arg1 / 100.0f;
+            g_cur_cmd++; g_cmd_started = false;
+            return;
+        case CMD_CUTPILLAR:
+            g_cfg.cutscene_pillarbox = (c->arg1 != 0);
+            g_cur_cmd++; g_cmd_started = false;
+            return;
+        case CMD_WAITFLAG:
+            break;
         case CMD_HUD:
             if ((int)g_cfg.hud_mode != c->arg1)
                 ultrawide_toggle_hud_mode();
@@ -568,13 +669,23 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
             g_cfg.menu_pillarbox = (c->arg1 != 0);
             g_cur_cmd++; g_cmd_started = false;
             return;
+        case CMD_PADMODE:
+            g_force_pad_mode = (c->arg1 != 0);
+            g_cur_cmd++; g_cmd_started = false;
+            return;
+        case CMD_GLYPHS:
+            g_cfg.dualsense_glyphs = c->arg1;
+            g_cur_cmd++; g_cmd_started = false;
+            return;
         case CMD_KEY:
             push_synth_key_event(c->arg1, true);
             g_held_scancode = c->arg1;
             g_hold_until_tick = now + (DWORD)c->arg2;
             break;
         case CMD_PAD:
-            g_pad_buttons = (WORD)c->arg1;
+            g_pad_buttons = (WORD)(c->arg1 & 0xFFFF);
+            g_pad_lt = (c->arg1 & PAD_LT) ? 255 : 0;
+            g_pad_rt = (c->arg1 & PAD_RT) ? 255 : 0;
             g_pad_packet++;
             g_pad_busy = true;
             g_pad_until_tick = now + (DWORD)c->arg2;
@@ -600,16 +711,19 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
                 if (gs[i] && pos + 8 < sizeof(active_gs))
                     pos += (size_t)snprintf(active_gs + pos, sizeof(active_gs) - pos, "%s%d", pos ? "," : "", i);
             }
-            tz_log("autotest: STATS[%s] fps=%.1f mode=%d inCutscene=%d menuPillar=%d gs=[%s]",
+            tz_log("autotest: STATS[%s] fps=%.1f mode=%d inCutscene=%d menuPillar=%d gs=[%s] t=%u ticks=%u frame=%u",
                    c->text, g_measured_fps, (int)fps_get_mode(),
-                   (int)fps_is_in_cutscene(), (int)ultrawide_is_menu_pillarbox_active(), active_gs);
+                   (int)fps_is_in_cutscene(), (int)ultrawide_is_menu_pillarbox_active(), active_gs,
+                   script_clock_ms(), playtime_ticks(), g_frame_count);
             g_cur_cmd++; g_cmd_started = false;
             return;
         }
         case CMD_EXIT:
-            tz_log("autotest: script complete, exiting cleanly");
-            ExitProcess(0);
-            return;
+            tz_log("autotest: script complete, asking the game to quit");
+            /* The game's own quit flag, checked by its main loop at 0x0095c17c (menu Quit sets it at
+             * 0x0065ef27). ExitProcess from here, the render thread, crashed in the game's teardown. */
+            *(volatile uint8_t *)mem_rebase(0x021308d1u) = 1;
+            break;
         }
     }
 
@@ -617,6 +731,23 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
     {
         g_cur_cmd++;
         g_cmd_started = false;
+    }
+    else if (c->type == CMD_WAITFLAG)
+    {
+        bool set = ((volatile uint8_t *)mem_rebase(0x02130308u))[c->arg1] != 0;
+        bool timed_out = (now - g_cmd_start_tick) >= (DWORD)c->arg3;
+        if (set == (c->arg2 != 0) || timed_out)
+        {
+            if (timed_out)
+                tz_log("autotest: waitflag %d=%d TIMED OUT", c->arg1, c->arg2);
+            g_cur_cmd++;
+            g_cmd_started = false;
+        }
+    }
+    else if (c->type == CMD_EXIT && (now - g_cmd_start_tick) >= 8000)
+    {
+        tz_log("autotest: the game ignored the quit request, terminating");
+        TerminateProcess(GetCurrentProcess(), 0);
     }
     else if (c->type == CMD_KEY && g_held_scancode < 0)
     {

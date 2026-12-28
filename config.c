@@ -19,8 +19,8 @@ static const char *DEFAULT_INI_CONTENT =
     "FPSMode = 0\r\n"
     "; Cap used when FPSMode = 2 (Variable). 0 = auto-detect monitor refresh (e.g. 175 Hz)\r\n"
     "VariableFPSCap = 0\r\n"
-    "; Framerate cap during in-engine cutscenes (30 recommended for lip-sync/pacing; 0 = match gameplay)\r\n"
-    "CutsceneFPS = 30\r\n"
+    "; Framerate cap during in-engine cutscenes (0 = match gameplay; 30 = force stock-faithful 30 FPS)\r\n"
+    "CutsceneFPS = 0\r\n"
     "; VSync override: auto, off, on\r\n"
     "VSync = auto\r\n"
     "; Convert integer timestep reads to continuous float + 60Hz Bresenham accumulator for >60 FPS\r\n"
@@ -41,6 +41,8 @@ static const char *DEFAULT_INI_CONTENT =
     "MoviePillarbox = 1\r\n"
     "; Black out side bars on 16:9 menus & Title Screen so no artwork seams show\r\n"
     "MenuPillarbox = 1\r\n"
+    "; Duration (ms) of the animated 21:9 <-> 16:9 bar transition (0 = instant snap)\r\n"
+    "PillarboxTransitionMs = 400\r\n"
     "\r\n"
     "[Enhancements]\r\n"
     "; Shadow map scale multiplier: 1 (stock), 2 (1024/2048/4096), 4 (capped at 4096)\r\n"
@@ -54,11 +56,26 @@ static const char *DEFAULT_INI_CONTENT =
     "; Skip TOZSplash.bmp startup popup\r\n"
     "SkipSplash = 1\r\n"
     "\r\n"
+    "[Controller]\r\n"
+    "; Native DualSense (PS5) support: input mapping + rumble via HID (works on Windows & Proton)\r\n"
+    "DualSenseEnabled = 1\r\n"
+    "; XInput user index the DualSense occupies (0..3)\r\n"
+    "DualSenseSlot = 0\r\n"
+    "; Map the DualSense touchpad click to Back\r\n"
+    "TouchpadAsBack = 0\r\n"
+    "; Select the game's controller scheme when a gamepad is connected (0 = leave the game's setting alone)\r\n"
+    "AutoSelectController = 1\r\n"
+    "; Log every DualSense button press and stick direction to tz_patch.log (0 = off, 1 = on)\r\n"
+    "DebugInput = 0\r\n"
+    "; Button prompts: 0 = follow the controller in use, 1 = always Xbox, 2 = always PlayStation\r\n"
+    "DualSenseGlyphs = 0\r\n"
+    "\r\n"
     "[General]\r\n"
     "; Hotkeys: F9 = cycle FPS (30/60/Native), F10 = toggle HUD (Span/Centered), F11 = toggle Cutscene 16:9\r\n"
     "EnableHotkeys = 1\r\n"
     "LogToFile = 1\r\n"
-    "DumpOptionsLua = 0\r\n";
+    "; Diagnostic: save loaded UI textures to tz_dump and log every texture (slows loading)\r\n"
+    "DumpTextures = 0\r\n";
 
 static int str_ieq(const char *a, const char *b)
 {
@@ -104,7 +121,7 @@ void config_load(HMODULE self_module)
     memset(&g_cfg, 0, sizeof(g_cfg));
     g_cfg.fps_mode              = TZ_FPS_30;
     g_cfg.variable_fps_cap      = 0;
-    g_cfg.cutscene_fps          = 30;
+    g_cfg.cutscene_fps          = 0; /* follow gameplay FPS */
     g_cfg.vsync_mode            = TZ_VSYNC_AUTO;
     g_cfg.fix_high_fps_logic    = true;
 
@@ -117,6 +134,7 @@ void config_load(HMODULE self_module)
     g_cfg.cutscene_pillarbox    = true;
     g_cfg.movie_pillarbox       = true;
     g_cfg.menu_pillarbox        = true;
+    g_cfg.pillarbox_transition_ms = 400;
 
     g_cfg.shadow_scale          = 2;
     g_cfg.draw_distance_mult    = 2.0f;
@@ -124,9 +142,16 @@ void config_load(HMODULE self_module)
     g_cfg.auto_hide_cursor      = true;
     g_cfg.skip_splash           = true;
 
+    g_cfg.dualsense_enabled     = true;
+    g_cfg.dualsense_slot        = 0;
+    g_cfg.touchpad_as_back      = false;
+    g_cfg.auto_select_controller = true;
+    g_cfg.debug_input           = false;
+    g_cfg.dualsense_glyphs      = 0;
+
     g_cfg.enable_hotkeys        = true;
     g_cfg.log_to_file           = true;
-    g_cfg.dump_options_lua      = false;
+    g_cfg.dump_textures         = false;
 
     /* Resolve DLL directory for INI path */
     char full_path[MAX_PATH];
@@ -155,7 +180,7 @@ void config_load(HMODULE self_module)
     g_cfg.fps_mode = (TzFpsMode)fps_mode;
 
     g_cfg.variable_fps_cap   = (int)GetPrivateProfileIntA("Framerate", "VariableFPSCap", 0, g_ini_path);
-    g_cfg.cutscene_fps       = (int)GetPrivateProfileIntA("Framerate", "CutsceneFPS", 30, g_ini_path);
+    g_cfg.cutscene_fps       = (int)GetPrivateProfileIntA("Framerate", "CutsceneFPS", 0, g_ini_path);
     g_cfg.fix_high_fps_logic = GetPrivateProfileIntA("Framerate", "FixHighFPSLogic", 1, g_ini_path) != 0;
 
     char strbuf[64];
@@ -181,6 +206,9 @@ void config_load(HMODULE self_module)
     g_cfg.cutscene_pillarbox = GetPrivateProfileIntA("Ultrawide", "CutscenePillarbox", 1, g_ini_path) != 0;
     g_cfg.movie_pillarbox    = GetPrivateProfileIntA("Ultrawide", "MoviePillarbox", 1, g_ini_path) != 0;
     g_cfg.menu_pillarbox     = GetPrivateProfileIntA("Ultrawide", "MenuPillarbox", 1, g_ini_path) != 0;
+    g_cfg.pillarbox_transition_ms = (int)GetPrivateProfileIntA("Ultrawide", "PillarboxTransitionMs", 400, g_ini_path);
+    if (g_cfg.pillarbox_transition_ms < 0)  g_cfg.pillarbox_transition_ms = 0;
+    if (g_cfg.pillarbox_transition_ms > 4000) g_cfg.pillarbox_transition_ms = 4000;
 
     g_cfg.shadow_scale       = (int)GetPrivateProfileIntA("Enhancements", "ShadowScale", 2, g_ini_path);
     if (g_cfg.shadow_scale < 1) g_cfg.shadow_scale = 1;
@@ -197,9 +225,20 @@ void config_load(HMODULE self_module)
     g_cfg.auto_hide_cursor   = GetPrivateProfileIntA("Enhancements", "AutoHideCursor", 1, g_ini_path) != 0;
     g_cfg.skip_splash        = GetPrivateProfileIntA("Enhancements", "SkipSplash", 1, g_ini_path) != 0;
 
+    g_cfg.dualsense_enabled  = GetPrivateProfileIntA("Controller", "DualSenseEnabled", 1, g_ini_path) != 0;
+    g_cfg.dualsense_slot     = (int)GetPrivateProfileIntA("Controller", "DualSenseSlot", 0, g_ini_path);
+    if (g_cfg.dualsense_slot < 0) g_cfg.dualsense_slot = 0;
+    if (g_cfg.dualsense_slot > 3) g_cfg.dualsense_slot = 3;
+    g_cfg.touchpad_as_back   = GetPrivateProfileIntA("Controller", "TouchpadAsBack", 0, g_ini_path) != 0;
+    g_cfg.auto_select_controller = GetPrivateProfileIntA("Controller", "AutoSelectController", 1, g_ini_path) != 0;
+    g_cfg.debug_input        = GetPrivateProfileIntA("Controller", "DebugInput", 0, g_ini_path) != 0;
+    g_cfg.dualsense_glyphs   = (int)GetPrivateProfileIntA("Controller", "DualSenseGlyphs", 0, g_ini_path);
+    if (g_cfg.dualsense_glyphs < 0) g_cfg.dualsense_glyphs = 0;
+    if (g_cfg.dualsense_glyphs > 2) g_cfg.dualsense_glyphs = 2;
+
     g_cfg.enable_hotkeys     = GetPrivateProfileIntA("General", "EnableHotkeys", 1, g_ini_path) != 0;
     g_cfg.log_to_file        = GetPrivateProfileIntA("General", "LogToFile", 1, g_ini_path) != 0;
-    g_cfg.dump_options_lua   = GetPrivateProfileIntA("General", "DumpOptionsLua", 0, g_ini_path) != 0;
+    g_cfg.dump_textures      = GetPrivateProfileIntA("General", "DumpTextures", 0, g_ini_path) != 0;
 
     /* Auto-detect desktop resolution & refresh rate if 0 */
     int dw = 1920, dh = 1080, dhz = 60;

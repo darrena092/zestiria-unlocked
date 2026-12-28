@@ -1,0 +1,69 @@
+# Button prompts in controller mode: DualSenseGlyphs = 0 (auto), then 1 (Xbox), on each screen
+padmode 1
+wait 9500
+pad A 150
+wait 2500
+pad START 180
+wait 600
+pad A 180
+wait 2500
+pad A 180
+wait 1800
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad A 180
+wait 1500
+glyphs 0
+wait 400
+shot 01_controls_settings_ps.bmp
+glyphs 1
+wait 400
+shot 01_controls_settings_xbox.bmp
+glyphs 0
+pad B 180
+wait 1200
+pad DOWN 120
+wait 300
+pad A 180
+wait 1500
+shot 02_graphics_ps.bmp
+glyphs 1
+wait 400
+shot 02_graphics_xbox.bmp
+glyphs 0
+pad B 180
+wait 1200
+pad UP 120
+wait 300
+pad UP 120
+wait 300
+pad A 180
+wait 1500
+pad A 180
+wait 800
+pad UP 120
+wait 300
+pad A 180
+wait 7000
+shot 03_field_ps.bmp
+glyphs 1
+wait 400
+shot 03_field_xbox.bmp
+glyphs 0
+pad START 180
+wait 1200
+pad DOWN 120
+wait 250
+pad DOWN 120
+wait 250
+pad A 180
+wait 1500
+shot 04_diagram_ps.bmp
+glyphs 1
+wait 400
+shot 04_diagram_xbox.bmp
+glyphs 0
+stats end
+exit

@@ -1,4 +1,5 @@
 # Verify hybrid behavior: 16:9 blackout on takeover menus (Title/Camp) + native 21:9 on transparent overlays (Pause/Controls/AreaMap)
+autopad 0
 fps 2
 wait 9500
 key 40 150

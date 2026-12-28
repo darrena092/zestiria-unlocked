@@ -1,4 +1,5 @@
 # Verify 16:9 side-bar blackout on Title, Pause, Controls, Save Point menu, and full 21:9 on field
+autopad 0
 fps 2
 wait 9500
 # Confirm English audio

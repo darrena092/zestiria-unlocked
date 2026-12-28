@@ -1,3 +1,7 @@
 xinput1_3.dll
 test_shots/
 *.bmp
+backup_saves/
+tests/bin/
+# Generated from the game's own artwork by tools/make_ps_glyphs.py; do not redistribute
+glyphs/*.png
