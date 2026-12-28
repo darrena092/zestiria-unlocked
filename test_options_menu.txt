@@ -1,6 +1,6 @@
-# The patch's rows in Graphics Settings, with a pad: change every row and Confirm, back out without
-# confirming, Reset, then load a save to see the result. run_test.sh puts tz_patch.ini back afterwards
-# and leaves the changed one in test_shots/tz_patch.ini.after.
+# The Zestiria Unlocked page, with a pad: change rows and Confirm, back out without confirming, Reset, look at
+# Graphics Settings, then load a save to see the result and open the page from the field menu.
+# run_test.sh puts tz_patch.ini back afterwards and leaves the changed one in test_shots/tz_patch.ini.after.
 padmode 1
 wait 9500
 pad A 150
@@ -11,38 +11,25 @@ pad A 180
 wait 2500
 pad A 180
 wait 1800
-# Title menu -> Graphics Settings (the first D-pad press is ignored)
+# Title menu -> Zestiria Unlocked, under Graphics Settings (the first D-pad press only opens the menu)
 pad DOWN 120
 wait 300
 pad DOWN 120
 wait 300
 pad DOWN 120
 wait 300
+pad DOWN 120
+wait 300
+shot 01_title.bmp
 pad A 180
 wait 1500
 fps display
-# Framerate: Display -> 240
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
+shot 02_page.bmp
+# Framerate -> 240, cutscene framerate -> 30, bars -> Off, HUD -> Centered, field of view -> 1.2x,
+# prompts -> Xbox, shadows -> 4x, draw distance -> 3.0x
 pad LEFT 120
 wait 250
-shot 01_framerate_240.bmp
 stats pending
-# Cutscene framerate -> 30, bars -> Off, HUD -> Centered, field of view -> 1.2x, prompts -> Xbox
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
 pad DOWN 120
 wait 250
 pad RIGHT 120
@@ -64,27 +51,33 @@ wait 250
 pad DOWN 120
 wait 250
 pad RIGHT 120
-wait 400
-shot 02_all_changed.bmp
+wait 250
+pad DOWN 120
+wait 250
+pad RIGHT 120
+wait 250
+pad DOWN 120
+wait 250
+pad RIGHT 120
+wait 250
+wait 200
+shot 03_all_changed.bmp
 # Confirm, Yes
 pad START 180
 wait 1500
-shot 03_confirm_window.bmp
+shot 04_confirm_window.bmp
 pad UP 120
 wait 300
 pad A 180
 wait 2000
 stats confirmed
-shot 04_title.bmp
-# Open it again: the values are still there. Change Framerate and prompts, then Back, Yes (discard)
+# Open it again: the values are still there. Change two, then Back, Yes (discard)
 pad A 180
 wait 1500
 shot 05_reopened.bmp
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
 pad LEFT 120
+wait 250
+pad DOWN 120
 wait 250
 pad LEFT 120
 wait 400
@@ -97,7 +90,7 @@ wait 300
 pad A 180
 wait 2000
 stats backed_out
-# Reset, Yes: the patch's defaults, still pending. Then Back, Yes
+# Reset, Yes: the defaults, still pending. Then Back, Yes
 pad A 180
 wait 1500
 pad Y 180
@@ -106,35 +99,7 @@ pad UP 120
 wait 300
 pad A 180
 wait 1000
-shot 08_reset_top.bmp
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-pad DOWN 120
-wait 250
-wait 400
-shot 09_reset_bottom.bmp
+shot 08_reset.bmp
 pad B 180
 wait 1500
 pad UP 120
@@ -142,6 +107,14 @@ wait 300
 pad A 180
 wait 2000
 stats reset_backed_out
+# Graphics Settings has only the game's own rows
+pad UP 120
+wait 300
+pad A 180
+wait 1500
+shot 09_graphics_settings.bmp
+pad B 180
+wait 1500
 # Continue -> field, with the confirmed values
 pad UP 120
 wait 300
@@ -157,4 +130,21 @@ pad A 180
 wait 7000
 shot 10_field.bmp
 stats field
+# Field menu -> System -> Options -> first row
+pad Y 150
+wait 2500
+pad LEFT 120
+wait 700
+pad A 150
+wait 1200
+pad RIGHT 120
+wait 400
+pad RIGHT 120
+wait 400
+pad A 150
+wait 2500
+shot 11_field_options.bmp
+pad A 150
+wait 2500
+shot 12_field_page.bmp
 exit

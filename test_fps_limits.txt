@@ -1,4 +1,4 @@
-# Every frame rate limit: measured rates, then the Framerate row stepped through its list.
+# Every frame rate limit: measured rates, then the Framerate row of the settings page stepped through its list.
 # REFRESH=120 ./run_test.sh test_fps_limits.txt shows Display following another display;
 # To go above the display rate, bypass the compositor's pacing:
 #   ENABLE_GAMESCOPE_WSI=0 DXVK_CONFIG='d3d9.presentInterval = 0' PRELUDE='vsync 0' ./run_test.sh test_fps_limits.txt
@@ -15,7 +15,9 @@ wait 2000
 # Dismiss PRESS ANY KEY
 key 40 180
 wait 1800
-# Graphics Settings, down to the Framerate row
+# Zestiria Unlocked, first row
+key 81 120
+wait 300
 key 81 120
 wait 300
 key 81 120
@@ -24,10 +26,6 @@ key 81 120
 wait 300
 key 40 180
 wait 1500
-key 81 120
-wait 300
-key 81 120
-wait 300
 fps 30
 wait 300
 shot 01_row_0.bmp

@@ -1,5 +1,5 @@
 /*
- * Tales of Zestiria Unified Patch - Native DualSense (PS5) Support
+ * Zestiria Unlocked - Native DualSense (PS5) Support
  *
  * Talks to the controller over the Windows HID stack (SetupAPI + hid.dll +
  * overlapped ReadFile/WriteFile). Wine/Proton implements the same stack on top of

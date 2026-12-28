@@ -1,5 +1,5 @@
 /*
- * Tales of Zestiria Unified Patch - keyboard / controller scheme selection
+ * Zestiria Unlocked - keyboard / controller scheme selection
  */
 #include "pad_scheme.h"
 #include "common.h"

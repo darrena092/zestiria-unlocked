@@ -1,5 +1,5 @@
 /*
- * Tales of Zestiria Unified Patch - Visual & QoL Enhancements
+ * Zestiria Unlocked - Visual & QoL Enhancements
  *
  * Verified binary targets:
  *  - Shadow map resolution (0x00a622f3):

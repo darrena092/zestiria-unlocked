@@ -1,11 +1,12 @@
 /*
- * Tales of Zestiria Unified Patch - PlayStation button prompts (see glyphs.h).
+ * Zestiria Unlocked - PlayStation button prompts (see glyphs.h).
  */
 #include "glyphs.h"
 #include "active_input.h"
 #include "autotest.h"
 #include "config.h"
 #include "memory.h"
+#include "prompt_art.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,13 @@
 
 #define TZ_D3DSPD_IUNKNOWN 0x00000001u
 #define TZ_D3DFMT_A8R8G8B8 21u
+#define TZ_D3DPOOL_MANAGED 1u
+#define TZ_D3DX_DEFAULT    0xFFFFFFFFu
+
+/* Textures, by the CRC32 of their files. The same in every game language. */
+#define CRC_PROMPTS          0x74f5352du /* prompt atlas, 512x240 */
+#define CRC_PROMPTS_PS       0x8d7a5256u /* prompt atlas of the console version, 1024x512; loaded, never drawn */
+#define CRC_CONTROLS_DIAGRAM 0xa5d6e8b6u /* pad picture of the Controls screen, 2560x1440 */
 
 typedef HRESULT (WINAPI *PFN_CreateTexFromMemEx)(
     void *dev, const void *src, UINT src_size, UINT w, UINT h, UINT mips, DWORD usage,
@@ -35,7 +43,7 @@ static void com_release(void *obj)
     ((PFN_Release)(uintptr_t)(*(void ***)obj)[2])(obj);
 }
 
-/* --- Replacement art: <dll_dir>/glyphs/<crc32>.png --- */
+/* --- Custom art: <dll_dir>/glyphs/<crc32>.png wins over the built-in pictures --- */
 
 #define MAX_ART 32
 
@@ -98,7 +106,8 @@ static BOOL CALLBACK load_art(PINIT_ONCE once, PVOID param, PVOID *ctx)
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
-    tz_log("glyphs: %d PlayStation texture(s) available in %sglyphs", g_num_art, tz_get_dll_dir());
+    if (g_num_art)
+        tz_log("glyphs: using %d custom texture(s) from %sglyphs", g_num_art, tz_get_dll_dir());
     return TRUE;
 }
 
@@ -108,6 +117,79 @@ static const GlyphArt *find_art(uint32_t crc)
         if (g_art[i].crc == crc)
             return &g_art[i];
     return NULL;
+}
+
+/* --- Built-in art, made from the game's textures as they load --- */
+
+static ArtImage g_ps_atlas;            /* decoded, kept for good once seen */
+static void    *g_prompts_dds = NULL;  /* finished prompt atlas: it is loaded with every menu */
+static size_t   g_prompts_dds_size = 0;
+static SRWLOCK  g_built_lock = SRWLOCK_INIT;
+
+static void keep_ps_atlas(const void *src, size_t size)
+{
+    AcquireSRWLockExclusive(&g_built_lock);
+    if (!g_ps_atlas.rgba && !art_decode_dds(src, size, &g_ps_atlas))
+        tz_log("glyphs: cannot read the PlayStation prompt atlas");
+    ReleaseSRWLockExclusive(&g_built_lock);
+}
+
+/* The PlayStation version of a texture as a DDS file, or NULL. *out_free: free() it after use. */
+static const void *build_art(uint32_t crc, const void *src, size_t size, size_t *out_size, bool *out_free)
+{
+    const void *dds = NULL;
+    ArtImage game = { 0 }, made = { 0 };
+    *out_free = false;
+
+    if (crc == CRC_PROMPTS)
+    {
+        AcquireSRWLockExclusive(&g_built_lock);
+        if (!g_prompts_dds && g_ps_atlas.rgba && art_decode_dds(src, size, &game) &&
+            art_make_prompt_atlas(&game, &g_ps_atlas, &made))
+            g_prompts_dds = art_encode_dds(&made, &g_prompts_dds_size);
+        dds = g_prompts_dds;
+        *out_size = g_prompts_dds_size;
+        ReleaseSRWLockExclusive(&g_built_lock);
+    }
+    else if (crc == CRC_CONTROLS_DIAGRAM && art_decode_dds(src, size, &game) && art_make_diagram(&game))
+    {
+        dds = art_encode_dds(&game, out_size);
+        *out_free = true;
+    }
+    art_free(&game);
+    art_free(&made);
+    return dds;
+}
+
+/* --- Labels of our title menu entry (title_menu.c) --- */
+
+static void *g_title_label[2]; /* plain, highlighted */
+
+static void create_title_labels(void *dev)
+{
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1))
+        return;
+    for (int i = 0; i < 2; i++)
+    {
+        ArtImage im;
+        size_t size = 0;
+        void *dds = art_make_title_label(i == 1, &im) ? art_encode_dds(&im, &size) : NULL;
+        art_free(&im);
+        /* In the managed pool, so it survives a device reset */
+        if (!dds || FAILED(g_orig_create(dev, dds, (UINT)size, 1280, 80, 1, 0, TZ_D3DFMT_A8R8G8B8, TZ_D3DPOOL_MANAGED,
+                                         TZ_D3DX_DEFAULT, TZ_D3DX_DEFAULT, 0, NULL, NULL, &g_title_label[i])))
+        {
+            g_title_label[i] = NULL;
+            tz_log("glyphs: cannot create the title menu label");
+        }
+        free(dds);
+    }
+}
+
+void *glyphs_title_label(bool highlighted)
+{
+    return g_title_label[highlighted ? 1 : 0];
 }
 
 /* --- Original/replacement pairs ---
@@ -324,17 +406,31 @@ static HRESULT WINAPI hook_create_texture(
     if (g_cfg.dump_textures)
         dump_texture(crc, (const uint8_t *)src, src_size);
 
-    const GlyphArt *art = find_art(crc);
+    create_title_labels(dev);
+    if (crc == CRC_PROMPTS_PS)
+        keep_ps_atlas(src, src_size);
+
+    const GlyphArt *custom = find_art(crc);
+    const void *art = custom ? custom->data : NULL;
+    size_t art_size = custom ? custom->size : 0;
+    bool art_owned = false;
+    if (!custom)
+        art = build_art(crc, src, src_size, &art_size, &art_owned);
     if (art)
     {
         /* Same parameters except the format: recompressing the art to DXT5 tints it */
         void *ps = NULL;
-        HRESULT ps_hr = g_orig_create(dev, art->data, art->size, w, h, mips, usage, TZ_D3DFMT_A8R8G8B8, pool,
+        HRESULT ps_hr = g_orig_create(dev, art, (UINT)art_size, w, h, mips, usage, TZ_D3DFMT_A8R8G8B8, pool,
                                       filter, mip_filter, color_key, NULL, NULL, &ps);
         int slot = (SUCCEEDED(ps_hr) && ps) ? add_pair(*out_tex, ps) : -1;
-        tz_log("glyphs: matched %08x (w=%d h=%d mips=%d pool=%lu) -> PlayStation texture %s (slot %d, hr=0x%08lx)",
-               crc, (int)w, (int)h, (int)mips, pool, slot >= 0 ? "ready" : "FAILED", slot, ps_hr);
+        tz_log("glyphs: matched %08x (w=%d h=%d mips=%d pool=%lu) -> %s PlayStation texture %s (slot %d, hr=0x%08lx)",
+               crc, (int)w, (int)h, (int)mips, pool, custom ? "custom" : "built-in",
+               slot >= 0 ? "ready" : "FAILED", slot, ps_hr);
     }
+    else if (crc == CRC_PROMPTS || crc == CRC_CONTROLS_DIAGRAM)
+        tz_log("glyphs: %08x: no PlayStation version, it stays Xbox", crc);
+    if (art_owned)
+        free((void *)(uintptr_t)art);
     return hr;
 }
 

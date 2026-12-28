@@ -9,41 +9,43 @@
 TzConfig g_cfg;
 static char g_ini_path[MAX_PATH] = {0};
 static int  g_detected_hz = 60;
+static char g_ultrawide_reason[128];
 
 static const char *DEFAULT_INI_CONTENT =
-    "; Tales of Zestiria Unified Patch Configuration (tz_patch.ini)\r\n"
+    "; Zestiria Unlocked settings (tz_patch.ini)\r\n"
     "; Delete this file to regenerate defaults.\r\n"
     "\r\n"
     "[Framerate]\r\n"
     "; Frame rate limit: a number (30 = the original game), display (the monitor's refresh rate) or unlimited\r\n"
-    "FPSLimit = 30\r\n"
-    "; Framerate cap during in-engine cutscenes (0 = match gameplay; 30 = force stock-faithful 30 FPS)\r\n"
+    "FPSLimit = 60\r\n"
+    "; Frame rate limit in real-time cutscenes: 0 = same as gameplay, 30 = as in the original game\r\n"
     "CutsceneFPS = 0\r\n"
     "; VSync override: auto, off, on\r\n"
     "VSync = auto\r\n"
-    "; Convert integer timestep reads to continuous float + 60Hz Bresenham accumulator for >60 FPS\r\n"
+    "; Keep the game at its normal speed at high frame rates (leave this on)\r\n"
     "FixHighFPSLogic = 1\r\n"
     "\r\n"
     "[Ultrawide]\r\n"
-    "Enabled = 1\r\n"
-    "; 0 = auto-detect desktop resolution (e.g. 3440x1440)\r\n"
+    "; auto = on when the display is wider than 16:9, 0 = off, 1 = on\r\n"
+    "Enabled = auto\r\n"
+    "; 0 = the size of the desktop\r\n"
     "Width = 0\r\n"
     "Height = 0\r\n"
     "BorderlessFullscreen = 1\r\n"
-    "; Additional FOV multiplier on top of true Hor+ scaling (1.0 = exact Hor+)\r\n"
+    "; How much the camera sees (1.0 = the game's own view, widened to fit the display)\r\n"
     "FOVMultiplier = 1.0\r\n"
-    "; HUD layout on ultrawide: span (uses 21:9 screen space unstretched) or centered (16:9 box)\r\n"
+    "; HUD: span = across the whole screen, centered = in the middle 16:9 area\r\n"
     "HudMode = span\r\n"
-    "; Automatically drop to 16:9 pillarboxed during in-engine cutscenes and Bink movies\r\n"
+    "; Show real-time cutscenes and movies in 16:9, with black bars at the sides\r\n"
     "CutscenePillarbox = 1\r\n"
     "MoviePillarbox = 1\r\n"
     "\r\n"
     "[Enhancements]\r\n"
-    "; Shadow map scale multiplier: 1 (stock), 2 (1024/2048/4096), 4 (capped at 4096)\r\n"
+    "; Shadow resolution: 1 (stock), 2 or 4 times\r\n"
     "ShadowScale = 2\r\n"
-    "; Draw distance / far-clip multiplier (1.0 = stock, 2.0 = extended)\r\n"
+    "; Draw distance multiplier (1.0 = stock)\r\n"
     "DrawDistanceMultiplier = 2.0\r\n"
-    "; Force Anisotropic Filtering on D3D9 samplers (0 = stock, 16 = 16x AF)\r\n"
+    "; Anisotropic filtering: 0 = the game's own setting, up to 16\r\n"
     "ForceAnisotropy = 16\r\n"
     "; Automatically hide mouse cursor after idle\r\n"
     "AutoHideCursor = 1\r\n"
@@ -131,7 +133,7 @@ void config_load(HMODULE self_module)
 {
     /* Set faithful defaults first */
     memset(&g_cfg, 0, sizeof(g_cfg));
-    g_cfg.fps_limit             = 30;
+    g_cfg.fps_limit             = 60;
     g_cfg.cutscene_fps          = 0; /* follow gameplay FPS */
     g_cfg.vsync_mode            = TZ_VSYNC_AUTO;
     g_cfg.fix_high_fps_logic    = true;
@@ -188,7 +190,7 @@ void config_load(HMODULE self_module)
     if (!config_parse_fps_limit(strbuf, &g_cfg.fps_limit))
     {
         /* Files from before FPSLimit: FPSMode 0 = 30, 1 = 60, 2 = VariableFPSCap (0 = display) */
-        int mode = (int)GetPrivateProfileIntA("Framerate", "FPSMode", 0, g_ini_path);
+        int mode = (int)GetPrivateProfileIntA("Framerate", "FPSMode", 1, g_ini_path);
         int cap  = (int)GetPrivateProfileIntA("Framerate", "VariableFPSCap", 0, g_ini_path);
         if (mode >= 2)
             g_cfg.fps_limit = cap > 0 ? clamp_fps(cap) : TZ_FPS_DISPLAY;
@@ -208,7 +210,11 @@ void config_load(HMODULE self_module)
     else
         g_cfg.vsync_mode = TZ_VSYNC_AUTO;
 
-    g_cfg.ultrawide_enabled     = GetPrivateProfileIntA("Ultrawide", "Enabled", 1, g_ini_path) != 0;
+    GetPrivateProfileStringA("Ultrawide", "Enabled", "auto", strbuf, sizeof(strbuf), g_ini_path);
+    bool ultrawide_auto = str_ieq(strbuf, "auto");
+    char strbuf_enabled[64];
+    memcpy(strbuf_enabled, strbuf, sizeof(strbuf_enabled));
+    g_cfg.ultrawide_enabled     = !ultrawide_auto && atoi(strbuf) != 0;
     g_cfg.width                 = (int)GetPrivateProfileIntA("Ultrawide", "Width", 0, g_ini_path);
     g_cfg.height                = (int)GetPrivateProfileIntA("Ultrawide", "Height", 0, g_ini_path);
     g_cfg.borderless_fullscreen = GetPrivateProfileIntA("Ultrawide", "BorderlessFullscreen", 1, g_ini_path) != 0;
@@ -261,6 +267,14 @@ void config_load(HMODULE self_module)
         g_cfg.width  = dw;
         g_cfg.height = dh;
     }
+    if (ultrawide_auto)
+    {
+        g_cfg.ultrawide_enabled = g_cfg.width * 9 > g_cfg.height * 16 + g_cfg.height / 5;
+        if (!g_cfg.ultrawide_enabled)
+            g_cfg.borderless_fullscreen = false; /* the game's own display settings, untouched */
+    }
+    snprintf(g_ultrawide_reason, sizeof(g_ultrawide_reason), "Enabled=%s, display %dx%d: ultrawide %s",
+             strbuf_enabled, g_cfg.width, g_cfg.height, g_cfg.ultrawide_enabled ? "on" : "off");
 }
 
 void config_format_fps_limit(int limit, char *out, size_t size)
@@ -371,6 +385,11 @@ bool config_write_key(const char *section, const char *key, const char *value)
     if (text)
         HeapFree(GetProcessHeap(), 0, text);
     return ok;
+}
+
+const char *config_ultrawide_reason(void)
+{
+    return g_ultrawide_reason;
 }
 
 int config_display_hz(void)

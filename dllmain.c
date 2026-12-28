@@ -1,5 +1,5 @@
 /*
- * Tales of Zestiria Unified Patch - DLL Entry Point
+ * Zestiria Unlocked - DLL Entry Point
  */
 #include "common.h"
 #include "config.h"
@@ -8,6 +8,7 @@
 #include "character_step.h"
 #include "cutscene_anim.h"
 #include "fps.h"
+#include "title_menu.h"
 #include "ultrawide.h"
 #include "enhancements.h"
 #include "dualsense.h"
@@ -54,7 +55,7 @@ static void patch_init(HMODULE self_module)
     tz_log_init(self_module, g_cfg.log_to_file);
     tz_install_crash_handler();
 
-    tz_log("=== Tales of Zestiria Unified Patch starting ===");
+    tz_log("=== Zestiria Unlocked starting ===");
     /* Controller support touches no game code, so it works with any build */
     dualsense_init();
     sdl_bridge_init(self_module);
@@ -79,6 +80,7 @@ static void patch_init(HMODULE self_module)
             character_step_init();
     }
     ultrawide_init();
+    title_menu_init();
     enhancements_init();
     autotest_init();
 

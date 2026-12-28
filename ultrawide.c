@@ -1,5 +1,5 @@
 /*
- * Tales of Zestiria Unified Patch - Ultrawide, HUD, Cutscene Pillarbox, D3D9 & Bink Hooks
+ * Zestiria Unlocked - Ultrawide, HUD, Cutscene Pillarbox, D3D9 & Bink Hooks
  *
  * Verified binary hook points:
  *  - 0x00959190: MatrixPerspectiveFov(out, fovY, aspect, nearZ, farZ) -> Hor+ 3D & 16:9 cutscene drop
@@ -24,6 +24,7 @@
 #include "memory.h"
 #include "options_menu.h"
 #include "pad_scheme.h"
+#include "title_menu.h"
 
 #include <math.h>
 #include <string.h>
@@ -510,7 +511,6 @@ static void enforce_display_globals(void)
 static void __cdecl hook_apply_graphics_settings(void)
 {
     g_orig_apply_gfx();
-    options_menu_commit();
     enforce_display_globals();
     apply_ui_bounds_for_hud_mode();
 }
@@ -780,7 +780,7 @@ static HRESULT STDMETHODCALLTYPE hook_d3d9_set_sampler_state(void *dev, DWORD sa
 
 static HRESULT STDMETHODCALLTYPE hook_d3d9_set_texture(void *dev, DWORD stage, void *tex)
 {
-    return g_orig_set_tex(dev, stage, glyphs_map_texture(tex));
+    return g_orig_set_tex(dev, stage, title_menu_map_texture(glyphs_map_texture(tex)));
 }
 
 static bool game_has_focus(void)
@@ -906,6 +906,7 @@ void ultrawide_on_frame(void)
 bool ultrawide_init(void)
 {
     glyphs_init();
+    tz_log("ultrawide: %s", config_ultrawide_reason());
     g_d3d_device_ptr = (void    **)mem_rebase(0x01029468u);
     g_bb_width_ptr   = (uint32_t *)mem_rebase(0x01029424u);
     g_bb_height_ptr  = (uint32_t *)mem_rebase(0x01029420u);

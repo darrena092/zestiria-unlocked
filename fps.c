@@ -1,5 +1,5 @@
 /*
- * Tales of Zestiria Unified Patch - High-FPS Timing & Frame Limiter Engine
+ * Zestiria Unlocked - High-FPS Timing & Frame Limiter Engine
  *
  * Key discoveries from Tales of Zestiria.exe:
  *  - 0x0094e720 (calcFrameTime): reads time-scale stack at 0x0213e95c under CS 0x0213e940,
@@ -532,13 +532,6 @@ static bool build_wrapped_frame_script(const FrameCountingScript *fs, const uint
     return build_wrapped_lua(orig_luac, orig_len, head, tail);
 }
 
-/* The menu shows 9 rows at a time and scrolls, so it takes more parameters as they are */
-static bool build_wrapped_gfx_common_lua(const uint8_t *orig_luac, size_t orig_len)
-{
-    static char tail[8192];
-    return options_menu_build_lua(tail, sizeof(tail)) && build_wrapped_lua(orig_luac, orig_len, "", tail);
-}
-
 /*
  * Controls Settings names the pad with STR_MENU_KEYCONFIG_KEY_CONTROLLER_SET_X360 ("Xbox 360 Controller")
  * whatever it is. GetControllerList() returns { keyboard, XInput pads..., DirectInput pads... } and is
@@ -588,12 +581,12 @@ static void __cdecl hook_lua_fparser(void *L, TZ_LuaSParser *p)
             const uint8_t *luac = (const uint8_t *)ls->s;
             bool wrapped = false;
 
-            if (strstr(p->name, "MenuGraphicsSettingsCommon") != NULL)
+            static char menu_script[8192];
+            if (options_menu_script(p->name, menu_script, sizeof(menu_script)))
             {
-                wrapped = build_wrapped_gfx_common_lua(luac, ls->size);
+                wrapped = build_wrapped_lua(luac, ls->size, "", menu_script);
                 if (wrapped)
-                    tz_log("fps: added the patch's rows to MenuGraphicsSettingsCommon (%u bytes)",
-                           (unsigned)g_wrapped_len);
+                    tz_log("options: changed menu script %s", p->name);
             }
             else if (strcmp(p->name, "MenuKeyPCMain") == 0)
             {

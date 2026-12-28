@@ -1,0 +1,50 @@
+# A fresh install: FRESH_INI=1 ./run_test.sh test_defaults.txt runs without a tz_patch.ini. Compare the log
+# line "ultrawide: Enabled=..." and the STATS lines; the settings page shows the same values.
+# SCREEN=1920x1080 for the 16:9 case.
+padmode 1
+# Logos, then the audio language screen (flag 6 set, then clear)
+waitflag 6 1 30000
+waitflag 6 0 30000
+wait 1000
+pad A 150
+# Skip the intro movie (flag 33), then PRESS ANY KEY once the title has faded in
+waitflag 33 1 10000
+wait 1500
+pad START 180
+waitflag 33 0 100000
+waitflag 31 1 5000
+waitflag 31 0 10000
+wait 1500
+pad A 180
+wait 3000
+stats title
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad A 180
+wait 1500
+shot 01_page.bmp
+pad B 180
+wait 1500
+pad UP 120
+wait 300
+pad UP 120
+wait 300
+pad UP 120
+wait 300
+pad A 180
+wait 1500
+pad A 180
+wait 800
+pad UP 120
+wait 300
+pad A 180
+wait 7000
+shot 02_field.bmp
+stats field
+exit

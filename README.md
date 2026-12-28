@@ -1,57 +1,78 @@
-# Tales of Zestiria Unified Patch (FPS + Ultrawide + Enhancements)
+# Zestiria Unlocked
 
-A clean, from-scratch C11 `xinput1_3.dll` patch for *Tales of Zestiria* PC (Windows & Linux/Proton).
+High frame rate, ultrawide and modern controller patch for *Tales of Zestiria* on PC. Unlocks the 30 FPS cap, fixes game speed and cutscenes at high frame rates, shows button prompts that match your controller, and puts its options in the game's own settings menu.
 
-## Features
+## Quick install
 
-- **Faithful 30 FPS Default + 60 FPS & High-Refresh (175 Hz+) Engine**
-  - Defaults to `30 FPS` (`FPSMode = 0`) for stock-faithful behavior.
-  - Supports **30 FPS**, **60 FPS** (no slow-motion on drops), and **Variable / Native Refresh Rate** (auto-detects your monitor refresh, e.g., 175 Hz).
-  - Unlocks both hardcoded `/ 60` software frame limiters (`0x00990f40` & `0x00992f30`) with a low-jitter QPC + `Sleep(1)` + spin limiter.
-  - Preserves the game's live **time-scale stack** (`0x0213e95c`) so battle hitstop, slow-motion, and pause work properly.
-  - Fixes Bullet Physics `fixedTimeStep` (`0x00d562d8`) without mutating the shared `1.0 / 60.0` `.rdata` constant.
-  - **Native In-Line Graphics Settings Option:** Injects the restored **Framerate** selector (`30 FPS` / `60 FPS` / `Variable (175 Hz)`) directly into the game's actual Graphics Settings menu (via Lua `f_parser` hook on `MenuGraphicsSettingsCommon`) wired to `CONFIG_PROFILE_PARAMETER_ID_FRAMES_PER_SECOND` (`GetConfigProfileInt`/`SetConfigProfileInt`).
-  - **>60 FPS Logic & Animation Scaling:** Converts all 96 x87 integer-timestep reads (`0x0217b468`) in-place to continuous float delta, patches the 5 `idiv` velocity calculations with an SSE2 scaler, drives integer tick counters (playtime clock, event timers, camera lerp) via a 60 Hz Bresenham accumulator, fixes Scaleform menu/feather animation speed (`0x0061b552`), and fixes `CCharacterController` hardcoded `1/30` dt steps (`0x006ae0d0` & `0x006ea2a5`).
-  - Automatically drops back to **30 FPS** during in-engine cutscenes (configurable).
-- **Ultrawide (`3440×1440` and any 21:9/32:9) + Auto-16:9 Cutscenes**
-  - Auto-detects native desktop resolution (`Width = 0`, `Height = 0`) and uses native SDL borderless desktop fullscreen.
-  - True **Hor+ 3D projection** (`MatrixPerspectiveFov` at `0x00959190`) with optional `FOVMultiplier`.
-  - **Unstretched HUD & Top-Left Minimap:** Expands virtual UI bounds (`SCREEN_WIDTH`/`SAFE_SCREEN_*`), keeps 2D `MatrixOrtho` (`0x00959260`) at 1:1 pixel aspect, hooks `RenderNaviMap` (`0x00671060`) to anchor the field minimap cleanly to the 21:9 top-left corner (while keeping the full-screen area map centered), and fixes `TO12::CCrossFade` (`0x0063d78f`) so area transitions fill the entire ultrawide screen with zero side artifacts.
-  - **Native 21:9 Overlays & Auto-16:9 Pillarboxing:** Transparent overlays over the live 3D world scale natively across full 21:9 (In-Game Pause dimmer via `0x00e61bf4`, `TO12::Fade` via `0x0213cb6c`, Pause Map Legend aligned under the 21:9 minimap via `0x00676d79`, and full-width 1:1 Area Map via `0x006711fd` + `CAreaMapTask` gradients). Full-screen 16:9 takeover screens/menus (`MenuPillarbox = 1`: Boot/Language Select, Title Screen, Graphics/Load/Save/Camp/Battle Menus, and Controls diagram), in-engine cutscenes (`CutscenePillarbox = 1`), and Bink movies (`MoviePillarbox = 1`) cleanly black out the outer side strips in `IDirect3DDevice9::EndScene`—without touching Proton/DXVK's `d3d9.dll`.
-- **Visual & QoL Enhancements**
-  - Shadow map resolution scaling (`ShadowScale = 2` → 1024/2048/4096)
-  - Extended draw distance & far-clip plane (`DrawDistanceMultiplier = 2.0`)
-  - Forced 16× Anisotropic Filtering on D3D9 samplers
-  - Mouse cursor auto-hide on idle
-  - Startup `TOZSplash.bmp` popup skip
-- **Runtime Hotkeys** (`EnableHotkeys = 1`)
-  - `F9`: Cycle FPS mode (`30` → `60` → `Variable / Native Hz`) and save to `tz_patch.ini`
-  - `F10`: Toggle HUD mode (`span` ↔ `centered`)
-  - `F11`: Toggle automatic 16:9 cutscene pillarboxing
+**Windows**
 
-## Building
+1. Download `xinput1_3.dll` from this project's **Releases** page (on the right side of the GitHub page).
+2. In Steam, right-click *Tales of Zestiria*, then **Manage**, then **Browse local files**. A folder opens.
+3. Put the file you downloaded in that folder, next to `Tales of Zestiria.exe`.
 
-Requires `i686-w64-mingw32-gcc` (`mingw-w64-gcc` on Arch Linux):
+**Linux and Steam Deck** (on the Deck, switch to Desktop Mode first)
 
-```bash
-make
-```
+1. Do the three steps above.
+2. In Steam, right-click the game, then **Properties**. Under **General**, paste this into **Launch Options**:
 
-## Installing
-
-1. Copy `xinput1_3.dll` into your *Tales of Zestiria* root directory (next to `Tales of Zestiria.exe`).
-2. **Linux / Steam Deck (Proton):** Set Steam Launch Options to:
    ```
    WINEDLLOVERRIDES="xinput1_3=n,b" %command%
    ```
-3. Launch once to generate `tz_patch.ini` and `tz_patch.log` next to `xinput1_3.dll`.
 
-## Silent Headless Testing (Linux / Proton)
+**Then** start the game and pick **Zestiria Unlocked** on the title screen to change the settings. While playing, it is at the top of the game menu's **System**, **Options** page.
 
-An automated headless test harness (`autotest.c` + `run_test.sh`) is built in and stays **100% dormant** during normal play (only activates when `TZ_AUTOTEST_SCRIPT` is set).
+To remove the patch, delete `xinput1_3.dll` from that folder. On Linux, clear the launch option too.
 
-It runs the game invisibly inside `gamescope --backend headless` with an isolated `XDG_RUNTIME_DIR`, ALSA null audio sink, in-process synthetic SDL2/XInput inputs, and GPU backbuffer screenshots—never stealing focus, audio, or display output:
+## What it does
 
-```bash
-./run_test.sh test_verify_all.txt
+- **Frame rate:** 60 FPS by default, or any other limit, or none. The game keeps its normal speed.
+- **Cutscenes:** real-time cutscenes play smoothly at high frame rates, without glitches at camera cuts.
+- **Ultrawide:** turns on by itself on displays wider than 16:9. The HUD is not stretched. Menus, movies and cutscenes stay in 16:9 with bars at the sides; the cutscene bars can be turned off.
+- **Controllers:** the game switches to the pad when one is connected. Button prompts follow the pad in use, Xbox or PlayStation, and change when you pick up the other one.
+- **DualSense:** read directly, with no Steam Input or other software needed. Other pads work through Steam Input.
+- **Picture:** sharper shadows, longer draw distance and 16x anisotropic filtering.
+- **Small things:** no splash popup, and the mouse cursor hides when idle.
+
+On a 16:9 display the ultrawide part stays off and the game's own resolution settings apply. Everything else works the same.
+
+## Settings
+
+**Zestiria Unlocked** is on the title screen under Graphics Settings, and is the first row of the Options page in the game menu (System, Options). It works like the game's own pages: Confirm applies and saves, Back discards, Reset selects the defaults.
+
+| Row | Choices | Default |
+|---|---|---|
+| Framerate | 30, 60, 90, 120, 144, 165, 240, Display, Unlimited | 60 |
+| Cutscene framerate | Match gameplay, 30, 60 | Match gameplay |
+| Cutscene bars * | Off, On | On |
+| HUD layout * | Span, Centered | Span |
+| Field of view * | 0.8x to 1.4x | 1.0x |
+| Button prompts | Auto, Xbox, PlayStation | Auto |
+| Shadow resolution ** | 1x, 2x, 4x | 2x |
+| Draw distance boost ** | 1.0x to 4.0x | 2.0x |
+
+\* Only on displays wider than 16:9. \** Takes effect after a restart.
+
+Every setting, including a few that are not on the page, is also in `tz_patch.ini`, which the first launch writes next to the DLL with comments. Delete the file to get the defaults back.
+
+Hotkeys: `F9` next frame rate limit, `F10` HUD layout, `F11` cutscene bars.
+
+## PlayStation prompts
+
+The PC game still contains the console version's PlayStation prompts but never shows them. The patch builds its prompt textures from them while the game runs, so no game artwork is included in this repository or in the DLL.
+
+To use your own prompts, put `74f5352d.png` (prompts) or `a5d6e8b6.png` (controller diagram) in a `glyphs` folder next to the DLL.
+
+## Building from source
+
+Needs `make` and `i686-w64-mingw32-gcc`.
+
 ```
+make
+make install     # GAME_DIR="..." if the game is not in the default Steam library
+```
+
+`make test` runs the controller parser tests. `run_test.sh` runs the scripted in-game tests under Proton.
+
+## Licence
+
+GPL-3.0-or-later, see [LICENSE](LICENSE). *Tales of Zestiria* belongs to Bandai Namco; this is an unofficial fan project and contains none of the game's files.

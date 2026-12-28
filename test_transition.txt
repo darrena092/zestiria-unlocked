@@ -1,5 +1,4 @@
-# Final verification: faithful 30 FPS default + area transition crossfade check
-autopad 0
+# Run to the door at the display rate (it does not open from here, so no area change)
 wait 9500
 # Confirm English audio
 key 40 150
@@ -43,10 +42,13 @@ key 82 120
 wait 300
 key 40 180
 wait 7000
+# Walk with the stick: the keyboard does not move the character while the controller scheme is selected
+padmode 1
+wait 500
 # Switch to 175 Hz (memory-only, doesn't touch tz_patch.ini!) and run straight to the exit door
 fps display
 wait 300
-key 26 5500
+stick 0 32000 5500
 key 40 180
 wait 250
 shot 02_crossfade_a.bmp

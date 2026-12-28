@@ -1,4 +1,4 @@
-# Verify native in-line Framerate option in Graphics Settings AND load save into live field!
+# Framerate option of the Zestiria Unlocked page, then load a save
 autopad 0
 wait 9500
 # Confirm audio language (English): Return (40)
@@ -12,7 +12,9 @@ wait 2000
 # Dismiss "PRESS ANY KEY"
 key 40 180
 wait 1800
-# Navigate to Graphics Settings (Down=81 x3, Return=40)
+# Zestiria Unlocked (Down=81 x4, Return=40)
+key 81 120
+wait 350
 key 81 120
 wait 350
 key 81 120
@@ -21,17 +23,12 @@ key 81 120
 wait 350
 key 40 180
 wait 1800
-# Move cursor down x2 onto Framerate row and screenshot!
-key 81 120
-wait 350
-key 81 120
-wait 350
-shot 01_gfx_fps_row.bmp
-# Test toggling Framerate with Left (80) -> 60 FPS -> Left -> 30 FPS!
+shot 01_fps_row.bmp
+# Framerate one step down with Left (80); pending until confirmed
 key 80 120
 wait 800
-shot 02_gfx_fps_60.bmp
-stats gfx_after_toggle
+shot 02_fps_step.bmp
+stats after_step
 # Back to Title Screen (Esc=41) -> confirm discard/exit if prompted
 key 41 180
 wait 1200
@@ -39,7 +36,9 @@ key 80 120
 wait 300
 key 40 180
 wait 1200
-# Move up to Continue (Up=82 x2, Return=40)
+# Move up to Continue (Up=82 x3, Return=40)
+key 82 120
+wait 350
 key 82 120
 wait 350
 key 82 120

@@ -2,13 +2,14 @@
 set -euo pipefail
 
 # Runs Tales of Zestiria completely invisibly inside headless gamescope
-# with audio disabled so the user's desktop, monitor, input, and YouTube
-# audio are 100% untouched!
+# with audio disabled, so the desktop, its input and its sound are not touched.
 #
 # Usage: run_test.sh [script.txt]
 #   GAME_DIR, PROTON, COMPAT_DATA, STEAM_CLIENT   override the install paths
 #   PRELUDE  script commands to run before the script itself, e.g. PRELUDE=$'fps 60\ncutscenefps 0'
+#   SCREEN   size of the headless display (default 3440x1440)
 #   REFRESH  refresh rate of the headless display in Hz (default 175)
+#   FRESH_INI  set to 1 to run without tz_patch.ini, as after a new install
 #   TIMEOUT  seconds before the game is killed (default 75)
 #   EXPECT   newline-separated grep -E patterns that must appear in tz_patch.log
 # Copies the log to test_shots/tz_patch.log. Exits non-zero if the patch did not
@@ -23,6 +24,7 @@ PROTON="${PROTON:-$HOME/.local/share/Steam/steamapps/common/Proton - Experimenta
 COMPAT_DATA="${COMPAT_DATA:-$HOME/.local/share/Steam/steamapps/compatdata/351970}"
 GAME_LOG="$GAME_DIR/tz_patch.log"
 XDG_DIR="/tmp/tz_test_xdg"
+SCREEN="${SCREEN:-3440x1440}"
 
 if [[ ! -f "$SCRIPT_FILE" ]]; then
     echo "run_test: no such script: $SCRIPT_FILE" >&2
@@ -97,10 +99,13 @@ for f in "$GAME_CFG" "$PATCH_INI"; do
     [[ -f "$f" ]] && cp "$f" "$BACKUP_DIR/"
 done
 trap restore_settings EXIT
+if [[ "${FRESH_INI:-0}" == 1 && -s "$BACKUP_DIR/tz_patch.ini" ]]; then
+    rm -f "${PATCH_INI:?}"
+fi
 
 cd "$GAME_DIR"
 timeout --kill-after=10 "${TIMEOUT:-75}" env -u WAYLAND_DISPLAY -u DISPLAY XDG_RUNTIME_DIR="$XDG_DIR" \
-    gamescope --backend headless -W 3440 -H 1440 -w 3440 -h 1440 -r "${REFRESH:-175}" -- \
+    gamescope --backend headless -W "${SCREEN%x*}" -H "${SCREEN#*x}" -w "${SCREEN%x*}" -h "${SCREEN#*x}" -r "${REFRESH:-175}" -- \
     "$PROTON" run "$GAME_DIR/Tales of Zestiria.exe" || true
 
 # --- Check the log (it must be from this run, not a stale one) ---

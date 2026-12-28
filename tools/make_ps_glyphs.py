@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Build the PlayStation button-prompt textures in glyphs/ from the game's own textures.
+"""Draw the patch's own artwork and write it to embedded_art.h, with the layout of the button prompts.
 
-Usage: make_ps_glyphs.py <dump dir> [output dir]
+Usage: make_ps_glyphs.py                              write embedded_art.h
+       make_ps_glyphs.py --png <dump dir> <out dir>   write the finished prompt textures as PNG
 
-<dump dir> is the tz_dump directory written by the patch with DumpTextures = 1. The PC game
-still loads the PlayStation prompt atlas of the console version (at twice the scale) but
-never draws from it, so most of the art is copied from there. L2/R2, Create and Options are
-drawn here, as the console atlas has them in other shapes or not at all.
+Only needed after changing the art or the layout below: embedded_art.h is in the repository.
 
-Each output is named after the CRC32 of the texture it replaces and has the same size.
+The PC game still loads the PlayStation prompt atlas of the console version (at twice the scale) but
+never draws from it. At run time glyphs.c copies most prompts from there, following COPIED_CELLS, and adds
+what is drawn here: L2/R2 plates, Create, Options, and the symbols and labels of the Controls diagram.
+Nothing in embedded_art.h comes from the game.
+
+--png does the same work offline from a tz_dump directory (DumpTextures = 1), to check glyphs.c against or
+as a starting point for custom prompts: <crc32>.png in a glyphs folder next to the DLL replaces the texture
+with that CRC32.
 """
 import sys
 from pathlib import Path
@@ -20,6 +25,7 @@ PS_ATLAS = "8d7a5256_1024x512"
 CONTROLS_DIAGRAM = "a5d6e8b6_2560x1440"
 
 FONT = "LiberationSans-Bold.ttf"
+TITLE_FONT = "NotoSerif-Regular.ttf"
 
 # Colours of the console atlas
 FACE = (51, 52, 51, 255)
@@ -108,9 +114,16 @@ def button_plate(width, height, box, radius):
     return im
 
 
+def trigger_plate():
+    """Both trigger cells have this size. Kept supersampled: the lettering is added before scaling down."""
+    (l, t, r, b), _ = TRIGGER_CELLS[0]
+    w, h = r - l, b - t
+    return button_plate(w, h, (0.5, 0.5, w - 0.5, h - 0.5), 5)
+
+
 def trigger(ps_atlas, cell, letters):
     w, h = cell[2] - cell[0], cell[3] - cell[1]
-    im = button_plate(w, h, (0.5, 0.5, w - 0.5, h - 0.5), 5)
+    im = trigger_plate()
     text = ps_atlas.crop(letters).resize(((w - 5) * SS, 15 * SS), Image.LANCZOS)
     im.alpha_composite(text, (5 * SS // 2, (h * SS - text.height) // 2))
     return im
@@ -159,28 +172,42 @@ def draw_symbol(d, name, cx, cy, r, width):
         d.line(pts + pts[:2], fill=colour, width=width, joint="curve")
 
 
+def scaled_cell(cell, art):
+    return art.resize((cell[2] - cell[0], cell[3] - cell[1]), Image.LANCZOS)
+
+
+def diagram_symbol(name):
+    size = (2 * DIAGRAM_BUTTON_RADIUS + 4) * SS
+    im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.ellipse((SS, SS, size - SS, size - SS), fill=(62, 63, 64, 255))
+    draw_symbol(d, name, size // 2, size // 2, 14 * SS, 3 * SS + SS // 2)
+    return im.resize((size // SS, size // SS), Image.LANCZOS)
+
+
+def diagram_label(box, background, text, height):
+    """The whole box, inclusive of its right and bottom edge: background and lettering."""
+    im = Image.new("RGBA", (box[2] - box[0] + 1, box[3] - box[1] + 1), background)
+    l, t, r, b = ImageFont.truetype(FONT, 200).getbbox(text)
+    w = min(round((r - l) * height / (b - t)), box[2] - box[0] - 2)
+    letters = fitted_text(text, w * SS, height * SS, (255, 255, 255, 255)).resize((w, height), Image.LANCZOS)
+    im.alpha_composite(letters, ((box[0] + box[2] - w) // 2 - box[0], (box[1] + box[3] - height + 1) // 2 - box[1]))
+    return im
+
+
+def diagram_patches():
+    """(left, top, art) in drawing order. Symbols are blended over the diagram, labels are opaque."""
+    r = DIAGRAM_BUTTON_RADIUS
+    for name, (cx, cy) in DIAGRAM_BUTTONS.items():
+        yield cx - r - 2, cy - r - 2, diagram_symbol(name)
+    for box, background, text, height in DIAGRAM_LABELS:
+        yield box[0], box[1], diagram_label(box, background, text, height)
+
+
 def make_diagram(dump):
     out = load(dump, CONTROLS_DIAGRAM)
-    d = ImageDraw.Draw(out)
-
-    r = DIAGRAM_BUTTON_RADIUS
-    size = (2 * r + 4) * SS
-    for name, (cx, cy) in DIAGRAM_BUTTONS.items():
-        im = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-        di = ImageDraw.Draw(im)
-        mid = size // 2
-        di.ellipse((SS, SS, size - SS, size - SS), fill=(62, 63, 64, 255))
-        draw_symbol(di, name, mid, mid, 14 * SS, 3 * SS + SS // 2)
-        im = im.resize((2 * r + 4, 2 * r + 4), Image.LANCZOS)
-        out.alpha_composite(im, (cx - r - 2, cy - r - 2))
-
-    for box, background, text, height in DIAGRAM_LABELS:
-        d.rectangle(box, fill=background)
-        font = ImageFont.truetype(FONT, 200)
-        l, t, rgt, b = font.getbbox(text)
-        w = min(round((rgt - l) * height / (b - t)), box[2] - box[0] - 2)
-        im = fitted_text(text, w * SS, height * SS, (255, 255, 255, 255)).resize((w, height), Image.LANCZOS)
-        out.alpha_composite(im, ((box[0] + box[2] - w) // 2, (box[1] + box[3] - height + 1) // 2))
+    for x, y, art in diagram_patches():
+        out.alpha_composite(art, (x, y))
 
     # The green guide button becomes a neutral one
     ring = out.crop(DIAGRAM_GUIDE_RING)
@@ -190,16 +217,113 @@ def make_diagram(dump):
     return out
 
 
+def title_label():
+    """Coverage of "Zestiria Unlocked" for the title menu, at the size and spacing of its other entries.
+    The glow and the highlight bar are made at run time."""
+    scale, spacing = 4, 3.2
+    font = ImageFont.truetype(TITLE_FONT, 43 * scale)
+    text = "Zestiria  Unlocked"
+    width = sum(font.getlength(c) + spacing * scale for c in text)
+    im = Image.new("L", (int(width) + 40, 80 * scale), 0)
+    x = 10.0
+    for c in text:
+        ImageDraw.Draw(im).text((x, 51 * scale), c, font=font, fill=255, anchor="ls")
+        x += font.getlength(c) + spacing * scale
+    im = im.crop(im.getbbox())
+    top = 21
+    return im.resize((round(im.width / scale * 1.04), round(im.height / scale)), Image.LANCZOS), top
+
+
+def runs(values, size):
+    """Run-length encoding: a count, then the value's bytes."""
+    out = []
+    for v in values:
+        if out and out[-1][1] == v and out[-1][0] < 255:
+            out[-1][0] += 1
+        else:
+            out.append([1, v])
+    return [b for n, v in out for b in ([n] + (list(v) if size > 1 else [v]))]
+
+
+def c_array(name, data):
+    lines = [", ".join(map(str, data[i:i + 32])) for i in range(0, len(data), 32)]
+    return f"static const uint8_t {name}[] = {{\n    " + ",\n    ".join(lines) + "\n};\n"
+
+
+def rgba_art(name, im):
+    # Fully transparent pixels carry no colour
+    pixels = [p if p[3] else (0, 0, 0, 0) for p in zip(*[iter(im.convert("RGBA").tobytes())] * 4)]
+    return c_array(name, runs(pixels, 4))
+
+
+def rect(box):
+    return "{ %d, %d, %d, %d }" % (box[0], box[1], box[2] - box[0], box[3] - box[1])
+
+
+def write_header(path):
+    copied = "".join(f"    {{ {rect(d)}, {rect(s)} }},\n" for d, s in COPIED_CELLS)
+    triggers = "".join(f"    {{ {rect(d)}, {rect(s)} }},\n" for d, s in TRIGGER_CELLS)
+    plate = trigger_plate()
+    create = scaled_cell(CREATE_CELL, menu_button(CREATE_CELL, "CREATE", "create"))
+    options = scaled_cell(OPTIONS_CELL, menu_button(OPTIONS_CELL, "OPTIONS", "options"))
+    label, label_top = title_label()
+
+    arrays = [rgba_art("art_trigger_plate", plate), rgba_art("art_create", create), rgba_art("art_options", options)]
+    patches = []
+    for i, (x, y, art) in enumerate(diagram_patches()):
+        arrays.append(rgba_art(f"art_diagram_{i}", art))
+        patches.append(f"    {{ {{ {x}, {y}, {art.width}, {art.height} }}, art_diagram_{i} }},\n")
+    arrays.append(c_array("art_title_label", runs(list(label.tobytes()), 1)))
+
+    path.write_text(f"""/* Generated by tools/make_ps_glyphs.py. Only this project's own drawings: nothing here comes from the game. */
+#pragma once
+
+#include <stdint.h>
+
+typedef struct {{ int x, y, w, h; }} ArtRect;
+typedef struct {{ ArtRect dst, src; }} ArtCopy;
+typedef struct {{ ArtRect dst; const uint8_t *rle; }} ArtPatch;
+
+/* Pictures are run-length encoded: a count, then R, G, B, A (one coverage byte in art_title_label) */
+
+/* Prompt atlas <- the game's PlayStation atlas */
+static const ArtCopy art_copied_cells[] = {{
+{copied}}};
+
+/* L2/R2: lettering from the PlayStation atlas on our plate, at {SS} times the final size */
+#define ART_TRIGGER_SCALE {SS}
+#define ART_TRIGGER_TEXT_H {15}
+static const ArtCopy art_trigger_cells[] = {{
+{triggers}}};
+
+#define ART_CREATE_CELL  {rect(CREATE_CELL)}
+#define ART_OPTIONS_CELL {rect(OPTIONS_CELL)}
+#define ART_GUIDE_RING   {rect(DIAGRAM_GUIDE_RING)}
+
+#define ART_TITLE_LABEL_W   {label.width}
+#define ART_TITLE_LABEL_H   {label.height}
+#define ART_TITLE_LABEL_TOP {label_top}
+
+{"".join(arrays)}
+static const ArtPatch art_diagram_patches[] = {{
+{"".join(patches)}}};
+""")
+
+
 def main():
-    if len(sys.argv) not in (2, 3):
-        sys.exit(__doc__)
-    dump = Path(sys.argv[1])
-    out = Path(sys.argv[2]) if len(sys.argv) == 3 else Path(__file__).resolve().parent.parent / "glyphs"
-    out.mkdir(parents=True, exist_ok=True)
-    for name, make in ((XBOX_ATLAS, make_atlas), (CONTROLS_DIAGRAM, make_diagram)):
-        path = out / f"{name.split('_')[0]}.png"
-        make(dump).save(path, optimize=True)
+    if len(sys.argv) == 1:
+        path = Path(__file__).resolve().parent.parent / "embedded_art.h"
+        write_header(path)
         print(path)
+    elif len(sys.argv) == 4 and sys.argv[1] == "--png":
+        dump, out = Path(sys.argv[2]), Path(sys.argv[3])
+        out.mkdir(parents=True, exist_ok=True)
+        for name, make in ((XBOX_ATLAS, make_atlas), (CONTROLS_DIAGRAM, make_diagram)):
+            path = out / f"{name.split('_')[0]}.png"
+            make(dump).save(path, optimize=True)
+            print(path)
+    else:
+        sys.exit(__doc__)
 
 
 if __name__ == "__main__":

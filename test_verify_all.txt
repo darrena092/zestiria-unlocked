@@ -1,5 +1,4 @@
-# Full automated verification: Graphics Settings (frame rate row), Top-Left Minimap, Running, & Area Transition
-autopad 0
+# Full automated verification: Graphics Settings, Top-Left Minimap, & Running
 wait 9500
 # Confirm English audio
 key 40 150
@@ -12,7 +11,7 @@ wait 2000
 # Dismiss PRESS ANY KEY
 key 40 180
 wait 1800
-# 1. Open Graphics Settings & verify "Framerate < Display (175 Hz)"
+# 1. Open Graphics Settings
 key 81 120
 wait 300
 key 81 120
@@ -25,7 +24,7 @@ key 81 120
 wait 300
 key 81 120
 wait 300
-shot 01_gfx_framerate.bmp
+shot 01_graphics_settings.bmp
 # Exit Graphics Settings (no changes made -> Esc returns straight to Title!)
 key 41 180
 wait 1200
@@ -49,10 +48,13 @@ wait 200
 shot 03_minimap_centered.bmp
 hud span
 wait 200
+# Walk with the stick: the keyboard does not move the character while the controller scheme is selected
+padmode 1
+wait 500
 # 4. Run straight down corridor through the green exit doorway into next area (test CCrossFade!)
-key 26 2400
+stick 0 32000 2400
 shot 04_corridor_mid.bmp
-key 26 2000
+stick 0 32000 2000
 shot 05_transition_or_next.bmp
 wait 1200
 shot 06_after_transition.bmp

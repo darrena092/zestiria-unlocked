@@ -20,13 +20,13 @@ typedef enum {
 
 typedef struct {
     /* [Framerate] */
-    int fps_limit;               /* 30 (default, stock), any other number, or TZ_FPS_* */
+    int fps_limit;               /* 60 (default), 30 (stock), any other number, or TZ_FPS_* */
     int cutscene_fps;            /* Default: 0 (match gameplay FPS), >0 = cap during cutscenes */
     TzVsyncMode vsync_mode;      /* auto / off / on */
     bool fix_high_fps_logic;     /* x87 float-timestep + Bresenham 60Hz + idiv velocity fix */
 
     /* [Ultrawide] */
-    bool ultrawide_enabled;      /* Master toggle */
+    bool ultrawide_enabled;      /* Master toggle; "auto" in the INI is resolved when it is read */
     int width;                   /* 0 = auto-detect desktop width */
     int height;                  /* 0 = auto-detect desktop height */
     bool borderless_fullscreen;  /* Use SDL borderless desktop fullscreen */
@@ -70,3 +70,6 @@ void config_format_fps_limit(int limit, char *out, size_t size);
 /* The limit in FPS, with the display's rate filled in; 0 = no limit */
 int  config_gameplay_fps(void);
 int  config_display_hz(void);
+
+/* For the log: the INI's Ultrawide Enabled, the display and the outcome */
+const char *config_ultrawide_reason(void);

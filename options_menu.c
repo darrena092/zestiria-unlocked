@@ -1,5 +1,5 @@
 /*
- * Tales of Zestiria Unified Patch - rows added to the Graphics Settings menu
+ * Zestiria Unlocked - our settings page (see options_menu.h)
  */
 #include "options_menu.h"
 #include "config.h"
@@ -14,10 +14,12 @@
  * without a function; the rest are not game ids and never reach the game's own code. */
 #define PARAM_FPS   2
 #define PARAM_FIRST 0x545A10
-#define PARAM_OPEN  0x545A20 /* the menu opened: forget what was pending */
-#define PARAM_RESET 0x545A21 /* the menu's Reset: the patch's defaults */
+#define PARAM_OPEN   0x545A20 /* the page opened: forget what was pending */
+#define PARAM_RESET  0x545A21 /* the page's Reset: the patch's defaults */
+#define PARAM_COMMIT 0x545A22 /* the page's Confirm */
+#define PARAM_PAGE   0x545A23 /* get, set: 1 = the page is ours, 0 = Graphics Settings */
 
-#define STAR "\xE2\x98\x85" /* U+2605 */
+#define PAGE_NAME "Zestiria Unlocked"
 
 typedef struct {
     const char *label;
@@ -31,8 +33,8 @@ typedef struct {
 
 static const OptionInfo g_options[OPT_COUNT] = {
     [OPT_FPS_LIMIT] = {
-        "Framerate", "The highest frame rate. To go above your monitor's refresh rate, turn VSync off.",
-        "Framerate", "FPSLimit", 30, false,
+        "Framerate", "The highest frame rate. To go above your monitor's refresh rate, turn VSync off in\\nGraphics Settings.",
+        "Framerate", "FPSLimit", 60, false,
         9, { 30, 60, 90, 120, 144, 165, 240, TZ_FPS_DISPLAY, TZ_FPS_UNLIMITED } },
     [OPT_CUTSCENE_FPS] = {
         "Cutscene framerate", "The highest frame rate in real-time cutscenes. 30 is how they originally ran.",
@@ -54,11 +56,20 @@ static const OptionInfo g_options[OPT_COUNT] = {
         "Button prompts", "Auto follows the controller you are using.",
         "Controller", "DualSenseGlyphs", 0, false,
         3, { 0, 1, 2 } },
+    [OPT_SHADOWS] = {
+        "Shadow resolution", "Multiplies the game's Shadow quality setting.\\nTakes effect after you restart the game.",
+        "Enhancements", "ShadowScale", 2, false,
+        3, { 1, 2, 4 } },
+    [OPT_DRAW_DISTANCE] = {
+        "Draw distance boost", "Multiplies the game's Draw distance setting, except Near.\\nTakes effect after you restart the game.",
+        "Enhancements", "DrawDistanceMultiplier", 200, false,
+        5, { 100, 150, 200, 300, 400 } },
 };
 
 static int  g_saved[OPT_COUNT];   /* what the INI holds */
 static int  g_pending[OPT_COUNT]; /* what the menu shows, where touched */
 static bool g_touched[OPT_COUNT];
+static bool g_page_is_ours = false;
 
 static int live_value(TzOption opt)
 {
@@ -70,6 +81,8 @@ static int live_value(TzOption opt)
     case OPT_HUD:           return (int)g_cfg.hud_mode;
     case OPT_FOV:           return (int)(g_cfg.fov_multiplier * 100.0f + 0.5f);
     case OPT_PROMPTS:       return g_cfg.dualsense_glyphs;
+    case OPT_SHADOWS:       return g_cfg.shadow_scale;
+    case OPT_DRAW_DISTANCE: return (int)(g_cfg.draw_distance_mult * 100.0f + 0.5f);
     default:                return 0;
     }
 }
@@ -96,13 +109,20 @@ static void apply_value(TzOption opt, int value)
     case OPT_PROMPTS:
         g_cfg.dualsense_glyphs = value;
         break;
+    /* Read once, at startup */
+    case OPT_SHADOWS:
+        g_cfg.shadow_scale = value;
+        break;
+    case OPT_DRAW_DISTANCE:
+        g_cfg.draw_distance_mult = (float)value / 100.0f;
+        break;
     default:
         break;
     }
 }
 
 /* 1.0, 1.1, 1.15 */
-static void format_fov(int percent, char *out, size_t size)
+static void format_factor(int percent, char *out, size_t size)
 {
     if (percent % 10)
         snprintf(out, size, "%d.%02d", percent / 100, percent % 100);
@@ -113,7 +133,7 @@ static void format_fov(int percent, char *out, size_t size)
 static void value_name(TzOption opt, int value, char *out, size_t size)
 {
     static const char *const prompts[] = { "Auto", "Xbox", "PlayStation" };
-    char fov[16];
+    char factor[16];
     switch (opt)
     {
     case OPT_FPS_LIMIT:
@@ -132,11 +152,15 @@ static void value_name(TzOption opt, int value, char *out, size_t size)
         snprintf(out, size, "%s", value == TZ_HUD_CENTERED ? "Centered" : "Span");
         break;
     case OPT_FOV:
-        format_fov(value, fov, sizeof(fov));
-        snprintf(out, size, "%sx", fov);
+    case OPT_DRAW_DISTANCE:
+        format_factor(value, factor, sizeof(factor));
+        snprintf(out, size, "%sx", factor);
         break;
     case OPT_PROMPTS:
         snprintf(out, size, "%s", prompts[value >= 0 && value <= 2 ? value : 0]);
+        break;
+    case OPT_SHADOWS:
+        snprintf(out, size, "%dx", value);
         break;
     default:
         out[0] = '\0';
@@ -150,8 +174,8 @@ static void save_value(TzOption opt, int value)
         config_format_fps_limit(value, text, sizeof(text));
     else if (opt == OPT_HUD)
         snprintf(text, sizeof(text), "%s", value == TZ_HUD_CENTERED ? "centered" : "span");
-    else if (opt == OPT_FOV)
-        format_fov(value, text, sizeof(text));
+    else if (opt == OPT_FOV || opt == OPT_DRAW_DISTANCE)
+        format_factor(value, text, sizeof(text));
     else
         snprintf(text, sizeof(text), "%d", value);
 
@@ -202,8 +226,20 @@ static int find_option(int id)
     return -1;
 }
 
+void options_menu_show_page(bool ours)
+{
+    g_page_is_ours = ours;
+}
+
+static void commit(void);
+
 bool options_menu_get(int id, int *out_value)
 {
+    if (id == PARAM_PAGE)
+    {
+        *out_value = g_page_is_ours;
+        return true;
+    }
     int i = find_option(id);
     if (i < 0)
         return false;
@@ -223,6 +259,17 @@ bool options_menu_set(int id, int value)
         return true;
     }
 
+    if (id == PARAM_COMMIT)
+    {
+        commit();
+        return true;
+    }
+    if (id == PARAM_PAGE)
+    {
+        options_menu_show_page(value != 0);
+        return true;
+    }
+
     int i = find_option(id);
     if (i < 0)
         return false;
@@ -231,7 +278,8 @@ bool options_menu_set(int id, int value)
     return true;
 }
 
-void options_menu_commit(void)
+/* Confirm: apply and save everything that changed */
+static void commit(void)
 {
     for (int i = 0; i < OPT_COUNT; i++)
     {
@@ -263,7 +311,12 @@ static bool append(char *buf, size_t size, size_t *pos, const char *fmt, ...)
     return true;
 }
 
-bool options_menu_build_lua(char *buf, size_t size)
+/*
+ * MenuGraphicsSettingsCommon describes the Graphics Settings page: rows, choices, names and help, each from
+ * a function that returns a table. For our page the same functions return our rows instead, and Confirm and
+ * Reset work on them alone; the game's list, windows, scrolling and input code stay as they are.
+ */
+static bool build_page(char *buf, size_t size)
 {
     size_t pos = 0;
     bool ok = append(buf, size, &pos, "_tz_orig()\nlocal rows = {\n");
@@ -273,10 +326,8 @@ bool options_menu_build_lua(char *buf, size_t size)
         const OptionInfo *o = &g_options[i];
         if (o->ultrawide_only && !ultrawide_is_wide())
             continue;
-        ok = ok && append(buf, size, &pos,
-                          "  { key = 'TZ_%d', id = %d, at = %s, name = \"" STAR " %s\",\n"
-                          "    help = \"%s\\n" STAR " Added by the patch.\",\n    values = { ",
-                          i, param_id((TzOption)i), i == OPT_FPS_LIMIT ? "3" : "nil", o->label, o->help);
+        ok = ok && append(buf, size, &pos, "  { key = 'TZ_%d', id = %d, name = \"%s\", help = \"%s\", values = { ",
+                          i, param_id((TzOption)i), o->label, o->help);
         int choices[TZ_MAX_CHOICES];
         int n = options_menu_choices((TzOption)i, choices);
         for (int k = 0; k < n; k++)
@@ -288,48 +339,153 @@ bool options_menu_build_lua(char *buf, size_t size)
         ok = ok && append(buf, size, &pos, "} },\n");
     }
 
-    /* The menu object describes itself with these functions, each returning a table by parameter or value
-     * name. Add ours to every one of them. */
     static const char tail[] =
         "}\n"
         "local C = MenuGraphicsSettingsCommon\n"
-        "if C and C.new then\n"
-        "  local new = C.new\n"
-        "  C.new = function(...)\n"
-        "    local o = new(...)\n"
-        "    local function extend(name, add)\n"
-        "      local get = o[name]\n"
-        "      o[name] = function(...)\n"
-        "        local t = get(...)\n"
-        "        for _, r in ipairs(rows) do add(t, r) end\n"
-        "        return t\n"
-        "      end\n"
+        "local new = C.new\n"
+        "C.new = function(...)\n"
+        "  local o = new(...)\n"
+        "  local function define(name, add)\n"
+        "    o[name] = function()\n"
+        "      local t = {}\n"
+        "      for _, r in ipairs(rows) do add(t, r) end\n"
+        "      return t\n"
         "    end\n"
-        "    extend('GetParameterOrderDefine', function(t, r) table.insert(t, r.at or #t + 1, r.key) end)\n"
-        "    extend('GetParameterConstDefine', function(t, r) t[r.key] = r.id end)\n"
-        "    extend('GetParameterNameDefine', function(t, r) t[r.key] = r.name end)\n"
-        "    extend('GetParameterExplanationDefine', function(t, r) t[r.key] = r.help end)\n"
-        "    extend('GetProfileOrderDefine', function(t, r)\n"
-        "      t[r.key] = {}\n"
-        "      for i in ipairs(r.values) do t[r.key][i] = r.key .. '_' .. i end\n"
-        "    end)\n"
-        "    extend('GetProfileConstDefine', function(t, r)\n"
-        "      for i, v in ipairs(r.values) do t[r.key .. '_' .. i] = v[1] end\n"
-        "    end)\n"
-        "    extend('GetProfileNameDefine', function(t, r)\n"
-        "      for i, v in ipairs(r.values) do t[r.key .. '_' .. i] = v[2] end\n"
-        "    end)\n"
-        "    local status, reset = o.GetAllStatus, o.ResetGraphicsSettings\n"
-        "    o.GetAllStatus = function(...)\n"
-        "      TO12.SetConfigProfileInt(0, %d, 0, 0)\n"
-        "      return status(...)\n"
+        "  end\n"
+        "  define('GetParameterOrderDefine', function(t, r) table.insert(t, r.key) end)\n"
+        "  define('GetParameterConstDefine', function(t, r) t[r.key] = r.id end)\n"
+        "  define('GetParameterNameDefine', function(t, r) t[r.key] = r.name end)\n"
+        "  define('GetParameterExplanationDefine', function(t, r) t[r.key] = r.help end)\n"
+        "  define('GetProfileOrderDefine', function(t, r)\n"
+        "    t[r.key] = {}\n"
+        "    for i in ipairs(r.values) do t[r.key][i] = r.key .. '_' .. i end\n"
+        "  end)\n"
+        "  define('GetProfileConstDefine', function(t, r)\n"
+        "    for i, v in ipairs(r.values) do t[r.key .. '_' .. i] = v[1] end\n"
+        "  end)\n"
+        "  define('GetProfileNameDefine', function(t, r)\n"
+        "    for i, v in ipairs(r.values) do t[r.key .. '_' .. i] = v[2] end\n"
+        "  end)\n"
+        "  local status, init = o.GetAllStatus, o.Initialize\n"
+        "  o.GetAllStatus = function(...)\n"
+        "    TO12.SetConfigProfileInt(0, %d, 0, 0)\n"
+        "    return status(...)\n"
+        "  end\n"
+        "  o.Initialize = function(self, ...)\n"
+        "    self.mEndCheck = true\n" /* ask before applying; the title screen sets this, the field does not */
+        "    return init(self, ...)\n"
+        "  end\n"
+        "  o.ApplyGraphicsSettings = function() TO12.SetConfigProfileInt(0, %d, 0, 0) end\n"
+        "  o.ResetGraphicsSettings = function() TO12.SetConfigProfileInt(0, %d, 0, 0) end\n"
+        "  return o\n"
+        "end\n"
+        /* The menus of the field share one Lua state, so this must leave other pages' titles alone. The mark
+         * is on MenuFunction because the title screen loads a new one each time. */
+        "if not rawget(MenuFunction, 'tz_title') then\n"
+        "  rawset(MenuFunction, 'tz_title', true)\n"
+        "  local set = MenuFunction.SetMenuCommonTitle\n"
+        "  MenuFunction.SetMenuCommonTitle = function(self, name, ...)\n"
+        "    set(self, name, ...)\n"
+        "    if name == 'MENU_GRAPHICS_SETTINGS' and TO12.GetConfigProfileInt(0, %d, 0) == 1 then\n"
+        "      self:SetMenuCommonTitleString('" PAGE_NAME "')\n"
         "    end\n"
-        "    o.ResetGraphicsSettings = function(...)\n"
-        "      reset(...)\n"
-        "      TO12.SetConfigProfileInt(0, %d, 0, 0)\n"
-        "    end\n"
-        "    return o\n"
         "  end\n"
         "end\n";
-    return ok && append(buf, size, &pos, tail, PARAM_OPEN, PARAM_RESET);
+    return ok && append(buf, size, &pos, tail, PARAM_OPEN, PARAM_COMMIT, PARAM_RESET, PARAM_PAGE);
+}
+
+/* The field menu's Options page: a first row that opens ours. It is of the kind that opens the key settings
+ * on consoles, which the PC version still handles but has no row for. */
+static bool build_config_row(char *buf, size_t size)
+{
+    size_t pos = 0;
+    return append(buf, size, &pos,
+        "_tz_orig()\n"
+        "local C = MenuConfigCommon\n"
+        "local new = C.new\n"
+        "C.new = function(...)\n"
+        "  local o = new(...)\n"
+        "  local function extend(name, add)\n"
+        "    local get = o[name]\n"
+        "    o[name] = function(...)\n"
+        "      local t = get(...)\n"
+        "      add(t)\n"
+        "      return t\n"
+        "    end\n"
+        "  end\n"
+        "  extend('GetParameterOrderDefine', function(t) table.insert(t, 1, 'TZ_PAGE') end)\n"
+        "  extend('GetProfileOrderDefine', function(t) t.TZ_PAGE = o:GetOrderConst('KEYCONFIG') end)\n"
+        "  extend('GetParameterNameDefine', function(t) t.TZ_PAGE = '" PAGE_NAME "' end)\n"
+        "  extend('GetParameterExplanationDefine', function(t)\n"
+        "    t.TZ_PAGE = 'Frame rate, picture and button prompt options.'\n"
+        "  end)\n"
+        /* The footer for that kind of row talks about battle controls */
+        "  local help = o.SetKeyHelp\n"
+        "  o.SetKeyHelp = function(self, name, ...)\n"
+        "    if name == 'KEY_HELP_KEY_CONFIG' and self.ORDER.PARAMETER[self.mSelectedOrder] == 'TZ_PAGE' then\n"
+        "      name = 'KEY_HELP_NORMAL'\n"
+        "    end\n"
+        "    return help(self, name, ...)\n"
+        "  end\n"
+        "  return o\n"
+        "end\n");
+}
+
+/* The value such a row shows is "<button picture> to Configure Controls": keep the picture */
+static bool build_config_value(char *buf, size_t size)
+{
+    size_t pos = 0;
+    return append(buf, size, &pos,
+        "_tz_orig()\n"
+        "local R = MenuConfigListItemR\n"
+        "local new = R.new\n"
+        "R.new = function(...)\n"
+        "  local o = new(...)\n"
+        "  local special = o.SetSpecial\n"
+        "  o.SetSpecial = function(self, ...)\n"
+        "    special(self, ...)\n"
+        "    if self.mListItem:GetMyParameterLuaId() == 'TZ_PAGE' then\n"
+        "      local s = MenuFunction:GetString('STR_MENU_CONFIG_PROFILE_KEYCONFIG')\n"
+        "      local button = type(s) == 'string' and string.match(s, '<Picture.->')\n"
+        "      self:SetString(true, (button and button .. ' ' or '') .. 'Open')\n"
+        "    end\n"
+        "  end\n"
+        "  return o\n"
+        "end\n");
+}
+
+/* Pressing the button on a row of that kind connects to MENU_KEY_PC; on ours, to our page */
+static bool build_config_input(char *buf, size_t size)
+{
+    size_t pos = 0;
+    return append(buf, size, &pos,
+        "_tz_orig()\n"
+        "local M = MenuConfigMain\n"
+        "local input = M.OnInput\n"
+        "M.OnInput = function(self, ...)\n"
+        "  if self.ORDER.PARAMETER[self.mSelectedOrder] ~= 'TZ_PAGE' then return input(self, ...) end\n"
+        "  local connect = MenuFunction.ConnectMenu\n"
+        "  MenuFunction.ConnectMenu = function(f, name, ...)\n"
+        "    if name == 'MENU_KEY_PC' then\n"
+        "      TO12.SetConfigProfileInt(0, %d, 0, 1)\n"
+        "      name = 'MENU_GRAPHICS_SETTINGS'\n"
+        "    end\n"
+        "    return connect(f, name, ...)\n"
+        "  end\n"
+        "  input(self, ...)\n"
+        "  MenuFunction.ConnectMenu = connect\n"
+        "end\n", PARAM_PAGE);
+}
+
+bool options_menu_script(const char *chunk, char *buf, size_t size)
+{
+    if (strcmp(chunk, "MenuGraphicsSettingsCommon") == 0)
+        return g_page_is_ours && build_page(buf, size);
+    if (strcmp(chunk, "MenuConfigCommon") == 0)
+        return build_config_row(buf, size);
+    if (strcmp(chunk, "MenuConfigListItemR") == 0)
+        return build_config_value(buf, size);
+    if (strcmp(chunk, "MenuConfigMain") == 0)
+        return build_config_input(buf, size);
+    return false;
 }

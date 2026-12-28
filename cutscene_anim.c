@@ -1,5 +1,5 @@
 /*
- * Tales of Zestiria Unified Patch - cutscene animation at high frame rates
+ * Zestiria Unlocked - cutscene animation at high frame rates
  *
  * Event cutscenes play authored clips (camera, characters, props) with one key every 2 ticks (1/30 s).
  * The stock game runs at 30 FPS and only ever shows the keys themselves. At a higher frame rate the

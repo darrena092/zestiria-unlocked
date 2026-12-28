@@ -1,5 +1,5 @@
 /*
- * Tales of Zestiria Unified Patch - character collision at high frame rates
+ * Zestiria Unlocked - character collision at high frame rates
  *
  * Characters move with a Bullet kinematic character controller, stepped once per frame. What it does at a
  * wall depends on the size of the step: its sideways sweep uses a shape grown by a fixed margin of 0.02,
