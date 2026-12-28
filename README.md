@@ -1,4 +1,4 @@
-<h1 align="center"><img src="docs/logo.png" alt="Zestiria Unlocked" width="720"></h1>
+<h1 align="center"><img src="docs/logo.png" alt="Zestiria Unlocked" width="480"></h1>
 
 An all-in-one modernisation of *Tales of Zestiria* on PC.
 
