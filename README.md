@@ -95,6 +95,10 @@ make install     # GAME_DIR="..." if the game is not in the default Steam librar
 
 `make test` runs the controller parser tests. `run_test.sh` runs the scripted in-game tests under Proton.
 
+## Contributing
+
+This is meant to be a community effort, and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Licence
 
 GPL-3.0-or-later, see [LICENSE](LICENSE). *Tales of Zestiria* belongs to Bandai Namco; this is an unofficial fan project and contains none of the game's files.
