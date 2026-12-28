@@ -10,10 +10,12 @@ set -euo pipefail
 #   SCREEN   size of the headless display (default 3440x1440)
 #   REFRESH  refresh rate of the headless display in Hz (default 175)
 #   FRESH_INI  set to 1 to run without tz_patch.ini, as after a new install
+#   GAME_RES   start with this resolution in the game's settings, e.g. 2560x1440
 #   TIMEOUT  seconds before the game is killed (default 75)
 #   EXPECT   newline-separated grep -E patterns that must appear in tz_patch.log
 # Copies the log to test_shots/tz_patch.log. Exits non-zero if the patch did not
-# finish initializing or an expected pattern is missing.
+# finish initializing, the script did not reach its end (a hang, a crash or the
+# timeout) or an expected pattern is missing.
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT_FILE="$(realpath "${1:-$REPO_DIR/test_smoke.txt}")"
@@ -82,6 +84,29 @@ START_MARK="$(mktemp)"
 GAME_CFG="$COMPAT_DATA/pfx/drive_c/users/steamuser/AppData/Local/BANDAI NAMCO Games/Tales of Zestiria/TOZ.cfg"
 PATCH_INI="$GAME_DIR/tz_patch.ini"
 BACKUP_DIR="$(mktemp -d)"
+# Saves: a script that goes astray in the menus must not leave anything behind
+mapfile -t SAVE_DIRS < <(find "$STEAM_CLIENT/userdata" -maxdepth 3 -type d -path '*/351970/remote' 2>/dev/null)
+restore_saves() {
+    local i dir f
+    for i in "${!SAVE_DIRS[@]}"; do
+        dir="${SAVE_DIRS[$i]}"
+        for f in "$dir"/*; do
+            if [[ -f "$f" && ! -e "$BACKUP_DIR/saves$i/$(basename "$f")" ]]; then
+                mv "$f" "$OUT_DIR/$(basename "$f").after"
+                echo "run_test: WARNING: the run created a save, moved to test_shots/$(basename "$f").after. Steam Cloud may bring it back: delete it in the game" >&2
+            fi
+        done
+        for f in "$BACKUP_DIR/saves$i"/*; do
+            if [[ -f "$f" ]] && ! cmp -s "$f" "$dir/$(basename "$f")"; then
+                cp -p "$f" "$dir/"
+                echo "run_test: WARNING: the run changed $(basename "$f"), put back" >&2
+            fi
+        done
+    done
+}
+for i in "${!SAVE_DIRS[@]}"; do
+    cp -rp "${SAVE_DIRS[$i]}" "$BACKUP_DIR/saves$i"
+done
 restore_settings() {
     local f saved
     for f in "$GAME_CFG" "$PATCH_INI"; do
@@ -93,6 +118,7 @@ restore_settings() {
             echo "run_test: restored $(basename "$f") (the run had changed it, see test_shots/$(basename "$f").after)"
         fi
     done
+    restore_saves
     rm -rf "${BACKUP_DIR:?}"
 }
 for f in "$GAME_CFG" "$PATCH_INI"; do
@@ -101,6 +127,9 @@ done
 trap restore_settings EXIT
 if [[ "${FRESH_INI:-0}" == 1 && -s "$BACKUP_DIR/tz_patch.ini" ]]; then
     rm -f "${PATCH_INI:?}"
+fi
+if [[ -n "${GAME_RES:-}" && -s "$BACKUP_DIR/TOZ.cfg" ]]; then
+    sed -i "s/^resolution_X=[0-9]*/resolution_X=${GAME_RES%x*}/; s/^resolution_Y=[0-9]*/resolution_Y=${GAME_RES#*x}/" "$GAME_CFG"
 fi
 
 cd "$GAME_DIR"
@@ -126,6 +155,7 @@ while IFS= read -r pattern; do
         status=1
     fi
 done <<< "=== Initialization complete ===
+autotest: script complete
 ${EXPECT:-}"
 
 [[ $status -eq 0 ]] && echo "run_test: PASS"

@@ -1,0 +1,93 @@
+# Ultrawide follows the resolution chosen in Graphics Settings, without a restart. Start at the ultrawide mode:
+#   GAME_RES=3440x1440 ./run_test.sh test_resolution.txt
+# The mode below it in the list has to be 16:9 (2560x1440 on the default 3440x1440 display).
+padmode 1
+wait 9500
+pad A 150
+wait 2500
+pad START 180
+wait 600
+pad A 180
+wait 2500
+pad A 180
+wait 1800
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad DOWN 120
+wait 300
+pad A 180
+wait 1500
+shot 01_page_wide.bmp
+pad B 180
+wait 1500
+# Graphics Settings, Resolution one step down, Confirm, Yes
+pad UP 120
+wait 300
+pad A 180
+wait 1500
+pad LEFT 120
+wait 300
+shot 02_chosen.bmp
+pad START 180
+wait 1500
+pad UP 120
+wait 300
+pad A 180
+wait 3000
+stats title_16_9
+shot 03_title_16_9.bmp
+# Zestiria Unlocked: no Cutscene bars, HUD layout, Field of view
+pad DOWN 120
+wait 300
+pad A 180
+wait 1500
+shot 04_page_16_9.bmp
+pad B 180
+wait 1500
+# And back up
+pad UP 120
+wait 300
+pad A 180
+wait 1500
+pad RIGHT 120
+wait 300
+pad START 180
+wait 1500
+pad UP 120
+wait 300
+pad A 180
+wait 3000
+stats title_wide
+shot 05_title_wide.bmp
+pad DOWN 120
+wait 300
+pad A 180
+wait 1500
+shot 06_page_wide.bmp
+pad B 180
+wait 1500
+pad UP 120
+wait 300
+pad UP 120
+wait 300
+pad UP 120
+wait 300
+pad A 180
+wait 1500
+pad A 180
+wait 800
+pad UP 120
+wait 300
+pad A 180
+wait 7000
+stats field_wide
+shot 07_field_wide.bmp
+# Built once at startup, so it must fit after the change
+pad START 180
+wait 1500
+shot 08_pause_wide.bmp
+exit

@@ -26,7 +26,7 @@ typedef struct {
     const char *help;           /* one line of the help box */
     const char *section, *key;  /* in tz_patch.ini */
     int         default_value;
-    bool        ultrawide_only; /* does nothing on a 16:9 display, so the row is left out there */
+    bool        ultrawide_only; /* does nothing at 16:9, so the row is left out there */
     int         num_usual;
     int         usual[9];
 } OptionInfo;

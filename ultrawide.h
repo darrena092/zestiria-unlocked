@@ -12,7 +12,7 @@ void ultrawide_on_frame(void);
 bool ultrawide_is_pillarbox_active(void);
 bool ultrawide_is_menu_pillarbox_active(void);
 
-/* Is the display wider than 16:9, so that bars, HUD layout and field of view settings do anything? */
+/* Is the game's current resolution wider than 16:9 (and ultrawide support enabled)? */
 bool ultrawide_is_wide(void);
 
 void ultrawide_set_hud_mode(TzHudMode mode);

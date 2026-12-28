@@ -26,10 +26,10 @@ typedef struct {
     bool fix_high_fps_logic;     /* x87 float-timestep + Bresenham 60Hz + idiv velocity fix */
 
     /* [Ultrawide] */
-    bool ultrawide_enabled;      /* Master toggle; "auto" in the INI is resolved when it is read */
-    int width;                   /* 0 = auto-detect desktop width */
-    int height;                  /* 0 = auto-detect desktop height */
-    bool borderless_fullscreen;  /* Use SDL borderless desktop fullscreen */
+    bool ultrawide_enabled;      /* Follow resolutions wider than 16:9 (auto and 1); false = never */
+    int width;                   /* 0 = the game's resolution setting */
+    int height;                  /* 0 = the game's resolution setting */
+    bool borderless_fullscreen;  /* Borderless at the display's own ultrawide resolution */
     float fov_multiplier;        /* 1.0 = exact Hor+ */
     TzHudMode hud_mode;          /* span or centered */
     bool cutscene_pillarbox;     /* Auto 16:9 pillarbox during in-engine cutscenes */
@@ -71,5 +71,8 @@ void config_format_fps_limit(int limit, char *out, size_t size);
 int  config_gameplay_fps(void);
 int  config_display_hz(void);
 
-/* For the log: the INI's Ultrawide Enabled, the display and the outcome */
-const char *config_ultrawide_reason(void);
+/* The desktop's size when the game was started */
+void config_desktop_size(int *out_w, int *out_h);
+
+/* Was there no tz_patch.ini before this launch? */
+bool config_is_first_launch(void);

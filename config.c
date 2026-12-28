@@ -9,7 +9,8 @@
 TzConfig g_cfg;
 static char g_ini_path[MAX_PATH] = {0};
 static int  g_detected_hz = 60;
-static char g_ultrawide_reason[128];
+static int  g_desktop_w, g_desktop_h;
+static bool g_first_launch;
 
 static const char *DEFAULT_INI_CONTENT =
     "; Zestiria Unlocked settings (tz_patch.ini)\r\n"
@@ -26,11 +27,12 @@ static const char *DEFAULT_INI_CONTENT =
     "FixHighFPSLogic = 1\r\n"
     "\r\n"
     "[Ultrawide]\r\n"
-    "; auto = on when the display is wider than 16:9, 0 = off, 1 = on\r\n"
+    "; auto or 1 = on whenever the resolution chosen in Graphics Settings is wider than 16:9, 0 = never\r\n"
     "Enabled = auto\r\n"
-    "; 0 = the size of the desktop\r\n"
+    "; 0 = the resolution chosen in Graphics Settings. Set both to force one that is not in its list\r\n"
     "Width = 0\r\n"
     "Height = 0\r\n"
+    "; Start in a borderless window at the display's own ultrawide resolution. Otherwise the game's Fullscreen setting applies\r\n"
     "BorderlessFullscreen = 1\r\n"
     "; How much the camera sees (1.0 = the game's own view, widened to fit the display)\r\n"
     "FOVMultiplier = 1.0\r\n"
@@ -115,6 +117,7 @@ static void write_default_ini_if_missing(const char *path)
         DWORD written = 0;
         WriteFile(f, DEFAULT_INI_CONTENT, (DWORD)strlen(DEFAULT_INI_CONTENT), &written, NULL);
         CloseHandle(f);
+        g_first_launch = true;
     }
 }
 
@@ -211,10 +214,7 @@ void config_load(HMODULE self_module)
         g_cfg.vsync_mode = TZ_VSYNC_AUTO;
 
     GetPrivateProfileStringA("Ultrawide", "Enabled", "auto", strbuf, sizeof(strbuf), g_ini_path);
-    bool ultrawide_auto = str_ieq(strbuf, "auto");
-    char strbuf_enabled[64];
-    memcpy(strbuf_enabled, strbuf, sizeof(strbuf_enabled));
-    g_cfg.ultrawide_enabled     = !ultrawide_auto && atoi(strbuf) != 0;
+    g_cfg.ultrawide_enabled     = str_ieq(strbuf, "auto") || atoi(strbuf) != 0;
     g_cfg.width                 = (int)GetPrivateProfileIntA("Ultrawide", "Width", 0, g_ini_path);
     g_cfg.height                = (int)GetPrivateProfileIntA("Ultrawide", "Height", 0, g_ini_path);
     g_cfg.borderless_fullscreen = GetPrivateProfileIntA("Ultrawide", "BorderlessFullscreen", 1, g_ini_path) != 0;
@@ -258,23 +258,19 @@ void config_load(HMODULE self_module)
     g_cfg.log_to_file        = GetPrivateProfileIntA("General", "LogToFile", 1, g_ini_path) != 0;
     g_cfg.dump_textures      = GetPrivateProfileIntA("General", "DumpTextures", 0, g_ini_path) != 0;
 
-    /* Auto-detect desktop resolution & refresh rate if 0 */
-    int dw = 1920, dh = 1080, dhz = 60;
-    tz_get_desktop_mode(&dw, &dh, &dhz);
-    g_detected_hz = dhz;
-    if (g_cfg.width <= 0 || g_cfg.height <= 0)
-    {
-        g_cfg.width  = dw;
-        g_cfg.height = dh;
-    }
-    if (ultrawide_auto)
-    {
-        g_cfg.ultrawide_enabled = g_cfg.width * 9 > g_cfg.height * 16 + g_cfg.height / 5;
-        if (!g_cfg.ultrawide_enabled)
-            g_cfg.borderless_fullscreen = false; /* the game's own display settings, untouched */
-    }
-    snprintf(g_ultrawide_reason, sizeof(g_ultrawide_reason), "Enabled=%s, display %dx%d: ultrawide %s",
-             strbuf_enabled, g_cfg.width, g_cfg.height, g_cfg.ultrawide_enabled ? "on" : "off");
+    /* Before the game changes the display mode */
+    tz_get_desktop_mode(&g_desktop_w, &g_desktop_h, &g_detected_hz);
+}
+
+void config_desktop_size(int *out_w, int *out_h)
+{
+    *out_w = g_desktop_w;
+    *out_h = g_desktop_h;
+}
+
+bool config_is_first_launch(void)
+{
+    return g_first_launch;
 }
 
 void config_format_fps_limit(int limit, char *out, size_t size)
@@ -385,11 +381,6 @@ bool config_write_key(const char *section, const char *key, const char *value)
     if (text)
         HeapFree(GetProcessHeap(), 0, text);
     return ok;
-}
-
-const char *config_ultrawide_reason(void)
-{
-    return g_ultrawide_reason;
 }
 
 int config_display_hz(void)

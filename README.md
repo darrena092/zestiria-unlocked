@@ -1,6 +1,28 @@
-# Zestiria Unlocked
+<h1 align="center"><img src="docs/logo.png" alt="Zestiria Unlocked" width="720"></h1>
 
-High frame rate, ultrawide and modern controller patch for *Tales of Zestiria* on PC. Unlocks the 30 FPS cap, fixes game speed and cutscenes at high frame rates, shows button prompts that match your controller, and puts its options in the game's own settings menu.
+An all-in-one modernisation of *Tales of Zestiria* on PC.
+
+**The game was built for 30 FPS, and its logic is tied to that frame rate.** Lift the cap on its own and the game speeds up, cutscenes fall apart and the character gets stuck on walls. Zestiria Unlocked fixes the timing underneath, which is why it can run at 120, 144, 240 FPS or uncapped and still play at the right speed.
+
+It also adds ultrawide support, controller handling that works like a modern game with matching Xbox or PlayStation button prompts, and its own settings page in the game's menus.
+
+![Ultrawide gameplay at 3440x1440](docs/screenshots/gameplay-ultrawide.jpg)
+
+<p align="center">
+  <img src="docs/screenshots/title-screen.jpg" alt="Zestiria Unlocked on the title screen" width="49%">
+  <img src="docs/screenshots/settings-page.jpg" alt="The Zestiria Unlocked settings page" width="49%">
+</p>
+
+## Fixed at the source
+
+Most of this patch is timing work. The game counts time in frames, so each of these was changed to follow real time instead:
+
+- **Game logic:** more than a hundred places in the game's code read a frame's length as a whole number of ticks. They now read the real elapsed time.
+- **Event scripts:** scripted scenes wait by counting frames. A 1.5 second pause lasted a quarter of a second at 175 FPS; it now lasts 1.5 seconds at any frame rate.
+- **Cutscene cameras:** above 30 FPS the camera slid between shots at every cut. Cuts are clean again.
+- **Collision:** wall collision broke down as frames got shorter and trapped the character against boundaries. It now runs in fixed steps.
+- **Battle and menus:** gauge recovery ran almost three times too fast at 175 FPS, and animation timing sped up with it. Both are corrected to follow real time.
+- **Frame pacing:** a frame limiter that holds its target, from 30 FPS to uncapped.
 
 ## Quick install
 
@@ -25,15 +47,15 @@ To remove the patch, delete `xinput1_3.dll` from that folder. On Linux, clear th
 
 ## What it does
 
-- **Frame rate:** 60 FPS by default, or any other limit, or none. The game keeps its normal speed.
+- **High frame rates:** play at 120, 144, 240, your display's refresh rate or uncapped, and the game still runs at its normal speed. It starts at 60; pick your limit on the settings page.
 - **Cutscenes:** real-time cutscenes play smoothly at high frame rates, without glitches at camera cuts.
-- **Ultrawide:** turns on by itself on displays wider than 16:9. The HUD is not stretched. Menus, movies and cutscenes stay in 16:9 with bars at the sides; the cutscene bars can be turned off.
+- **Ultrawide:** follows the resolution you choose in Graphics Settings: anything wider than 16:9 turns it on, without a restart. The HUD is not stretched. Menus, movies and cutscenes stay in 16:9 with bars at the sides; the cutscene bars can be turned off.
 - **Controllers:** the game switches to the pad when one is connected. Button prompts follow the pad in use, Xbox or PlayStation, and change when you pick up the other one.
 - **DualSense:** read directly, with no Steam Input or other software needed. Other pads work through Steam Input.
 - **Picture:** sharper shadows, longer draw distance and 16x anisotropic filtering.
 - **Small things:** no splash popup, and the mouse cursor hides when idle.
 
-On a 16:9 display the ultrawide part stays off and the game's own resolution settings apply. Everything else works the same.
+At a 16:9 resolution the picture is the game's own; everything else works the same. The first launch on an ultrawide display selects its full resolution once.
 
 ## Settings
 
@@ -50,7 +72,7 @@ On a 16:9 display the ultrawide part stays off and the game's own resolution set
 | Shadow resolution ** | 1x, 2x, 4x | 2x |
 | Draw distance boost ** | 1.0x to 4.0x | 2.0x |
 
-\* Only on displays wider than 16:9. \** Takes effect after a restart.
+\* Only at resolutions wider than 16:9. \** Takes effect after a restart.
 
 Every setting, including a few that are not on the page, is also in `tz_patch.ini`, which the first launch writes next to the DLL with comments. Delete the file to get the defaults back.
 

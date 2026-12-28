@@ -1,6 +1,7 @@
-# A fresh install: FRESH_INI=1 ./run_test.sh test_defaults.txt runs without a tz_patch.ini. Compare the log
-# line "ultrawide: Enabled=..." and the STATS lines; the settings page shows the same values.
-# SCREEN=1920x1080 for the 16:9 case.
+# A fresh install: FRESH_INI=1 ./run_test.sh test_defaults.txt runs without a tz_patch.ini. Compare the
+# "ultrawide:" lines and the STATS lines in the log; the settings page shows the same values.
+# SCREEN=1920x1080 for the 16:9 case. GAME_RES=2560x1440 shows the first launch selecting the display's
+# ultrawide resolution, and without FRESH_INI that later launches leave the choice alone.
 padmode 1
 # Logos, then the audio language screen (flag 6 set, then clear)
 waitflag 6 1 30000
