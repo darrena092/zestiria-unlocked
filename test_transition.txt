@@ -44,7 +44,7 @@ wait 300
 key 40 180
 wait 7000
 # Switch to 175 Hz (memory-only, doesn't touch tz_patch.ini!) and run straight to the exit door
-fps 2
+fps display
 wait 300
 key 26 5500
 key 40 180

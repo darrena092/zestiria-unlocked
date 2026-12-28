@@ -4,6 +4,8 @@
 #include "common.h"
 #include "config.h"
 #include "memory.h"
+#include "options_menu.h"
+#include "cutscene_anim.h"
 #include "fps.h"
 #include "ultrawide.h"
 #include "enhancements.h"
@@ -47,6 +49,7 @@ static void patch_init(HMODULE self_module)
     g_initialized = true;
 
     config_load(self_module);
+    options_menu_init();
     tz_log_init(self_module, g_cfg.log_to_file);
     tz_install_crash_handler();
 
@@ -68,7 +71,8 @@ static void patch_init(HMODULE self_module)
     tz_log("main module: base=0x%08X size=0x%08X",
            (unsigned)mem_image_base(), (unsigned)mem_image_size());
 
-    fps_init();
+    if (fps_init())
+        cutscene_anim_init();
     ultrawide_init();
     enhancements_init();
     autotest_init();

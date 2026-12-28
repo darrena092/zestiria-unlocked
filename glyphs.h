@@ -20,5 +20,8 @@ void glyphs_on_frame(void);
 /* Decide once per frame which prompts to show, so a frame never mixes the two. */
 void glyphs_on_present(void);
 
+/* Is the pad in use a PlayStation one, or DualSenseGlyphs set to treat it as one? */
+bool glyphs_playstation_wanted(void);
+
 /* The texture to bind when the game binds `tex` (usually `tex` itself). */
 void *glyphs_map_texture(void *tex);

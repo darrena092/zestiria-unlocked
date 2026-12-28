@@ -7,7 +7,8 @@ set -euo pipefail
 #
 # Usage: run_test.sh [script.txt]
 #   GAME_DIR, PROTON, COMPAT_DATA, STEAM_CLIENT   override the install paths
-#   PRELUDE  script commands to run before the script itself, e.g. PRELUDE=$'fps 1\ncutscenefps 0'
+#   PRELUDE  script commands to run before the script itself, e.g. PRELUDE=$'fps 60\ncutscenefps 0'
+#   REFRESH  refresh rate of the headless display in Hz (default 175)
 #   TIMEOUT  seconds before the game is killed (default 75)
 #   EXPECT   newline-separated grep -E patterns that must appear in tz_patch.log
 # Copies the log to test_shots/tz_patch.log. Exits non-zero if the patch did not
@@ -28,9 +29,15 @@ if [[ ! -f "$SCRIPT_FILE" ]]; then
     exit 2
 fi
 
+# Only one instance can run, and a run replaces the log: leave a game someone is playing alone
+if pgrep -f 'Tales of Zestiria\.exe' > /dev/null; then
+    echo "run_test: the game is already running, not starting another" >&2
+    exit 3
+fi
+
 mkdir -p "$OUT_DIR" "$XDG_DIR"
 chmod 700 "$XDG_DIR"
-rm -f "${OUT_DIR:?}"/*.bmp "${OUT_DIR:?}"/*.png "${OUT_DIR:?}"/*.lua "${OUT_DIR:?}"/*.luac
+rm -f "${OUT_DIR:?}"/*.bmp "${OUT_DIR:?}"/*.png "${OUT_DIR:?}"/*.lua "${OUT_DIR:?}"/*.luac "${OUT_DIR:?}"/*.after
 
 if [[ -n "${PRELUDE:-}" ]]; then
     { printf '%s\n' "$PRELUDE"; cat "$SCRIPT_FILE"; } > "$OUT_DIR/script_with_prelude.txt"
@@ -69,24 +76,31 @@ export SDL_AUDIODRIVER=dummy
 
 START_MARK="$(mktemp)"
 
-# The game saves its settings on some screens; put the user's back whatever a script did
+# A run may change the game's settings and tz_patch.ini; put the user's back whatever a script did
 GAME_CFG="$COMPAT_DATA/pfx/drive_c/users/steamuser/AppData/Local/BANDAI NAMCO Games/Tales of Zestiria/TOZ.cfg"
-CFG_BACKUP="$(mktemp)"
-restore_cfg() {
-    if [[ -s "$CFG_BACKUP" ]] && ! cmp -s "$CFG_BACKUP" "$GAME_CFG"; then
-        cp "$CFG_BACKUP" "$GAME_CFG"
-        echo "run_test: restored TOZ.cfg (the game had changed it)"
-    fi
-    rm -f "${CFG_BACKUP:?}"
+PATCH_INI="$GAME_DIR/tz_patch.ini"
+BACKUP_DIR="$(mktemp -d)"
+restore_settings() {
+    local f saved
+    for f in "$GAME_CFG" "$PATCH_INI"; do
+        saved="$BACKUP_DIR/$(basename "$f")"
+        [[ -s "$saved" ]] || continue
+        if ! cmp -s "$saved" "$f"; then
+            cp "$f" "$OUT_DIR/$(basename "$f").after"
+            cp "$saved" "$f"
+            echo "run_test: restored $(basename "$f") (the run had changed it, see test_shots/$(basename "$f").after)"
+        fi
+    done
+    rm -rf "${BACKUP_DIR:?}"
 }
-if [[ -f "$GAME_CFG" ]]; then
-    cp "$GAME_CFG" "$CFG_BACKUP"
-fi
-trap restore_cfg EXIT
+for f in "$GAME_CFG" "$PATCH_INI"; do
+    [[ -f "$f" ]] && cp "$f" "$BACKUP_DIR/"
+done
+trap restore_settings EXIT
 
 cd "$GAME_DIR"
 timeout --kill-after=10 "${TIMEOUT:-75}" env -u WAYLAND_DISPLAY -u DISPLAY XDG_RUNTIME_DIR="$XDG_DIR" \
-    gamescope --backend headless -W 3440 -H 1440 -w 3440 -h 1440 -r 175 -- \
+    gamescope --backend headless -W 3440 -H 1440 -w 3440 -h 1440 -r "${REFRESH:-175}" -- \
     "$PROTON" run "$GAME_DIR/Tales of Zestiria.exe" || true
 
 # --- Check the log (it must be from this run, not a stale one) ---

@@ -30,7 +30,7 @@ stats field_175hz
 key 26 1500
 shot 02_after_run_175hz.bmp
 # Switch to 30 FPS and run back (S = scancode 22) for 1.5s
-fps 0
+fps 30
 wait 400
 key 22 1500
 shot 03_after_run_30fps.bmp

@@ -227,10 +227,15 @@ void *glyphs_map_texture(void *tex)
     return tex;
 }
 
+bool glyphs_playstation_wanted(void)
+{
+    return g_cfg.dualsense_glyphs == 2 ||
+           (g_cfg.dualsense_glyphs == 0 && tz_input_active_family() == TZ_INPUT_FAMILY_PLAYSTATION);
+}
+
 void glyphs_on_present(void)
 {
-    bool want = g_cfg.dualsense_glyphs == 2 ||
-                (g_cfg.dualsense_glyphs == 0 && tz_input_active_family() == TZ_INPUT_FAMILY_PLAYSTATION);
+    bool want = glyphs_playstation_wanted();
     if (want != g_want_ps)
     {
         g_want_ps = want;

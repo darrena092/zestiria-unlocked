@@ -21,7 +21,9 @@
  */
 #include "fps.h"
 #include "autotest.h"
+#include "glyphs.h"
 #include "memory.h"
+#include "options_menu.h"
 
 #include <mmsystem.h>
 #include <math.h>
@@ -71,6 +73,7 @@ static double        g_ticks60        = 2.0; /* this frame's 60 Hz ticks and sec
 static double        g_frame_dt       = 1.0 / 30.0;
 static bool          g_timer_period_set = false;
 static TzFrameCallback g_frame_cb = NULL;
+static uint32_t      g_frame_number = 0;
 
 /* Trampolines for native Graphics Options Get/SetConfigProfileInt */
 typedef int  (__cdecl *PFN_GetConfigProfileInt)(void *ctx, int param_id);
@@ -138,36 +141,42 @@ bool fps_is_in_cutscene(void)
     return ((*g_in_cutscene) & 0x01) != 0;
 }
 
+/* 0 = no limit */
 static int get_active_target_fps(bool in_cutscene)
 {
     if (in_cutscene && g_cfg.cutscene_fps > 0)
         return g_cfg.cutscene_fps;
-    return config_get_effective_gameplay_fps();
+    return config_gameplay_fps();
 }
 
-void fps_set_mode(TzFpsMode mode, bool persist)
+void fps_set_limit(int limit)
 {
-    if (mode < TZ_FPS_30 || mode > TZ_FPS_VARIABLE)
-        mode = TZ_FPS_30;
-
-    g_cfg.fps_mode = mode;
+    g_cfg.fps_limit = limit;
     g_tick_accum = 0.0;
-    if (persist)
-        config_save_fps_mode(mode);
 
-    tz_log("fps: switched mode -> %d (effective target: %d FPS)",
-           (int)mode, config_get_effective_gameplay_fps());
+    char name[32];
+    fps_limit_name(limit, name, sizeof(name));
+    tz_log("fps: limit -> %s", name);
 }
 
-TzFpsMode fps_get_mode(void)
+void fps_limit_name(int limit, char *out, size_t size)
 {
-    return g_cfg.fps_mode;
+    if (limit == TZ_FPS_DISPLAY)
+        snprintf(out, size, "Display (%d Hz)", config_display_hz());
+    else if (limit == TZ_FPS_UNLIMITED)
+        snprintf(out, size, "Unlimited");
+    else
+        snprintf(out, size, "%d FPS", limit);
 }
 
-void fps_cycle_mode(void)
+void fps_cycle_limit(void)
 {
-    TzFpsMode next = (TzFpsMode)(((int)g_cfg.fps_mode + 1) % 3);
-    fps_set_mode(next, true);
+    int choices[TZ_MAX_CHOICES];
+    int n = options_menu_choices(OPT_FPS_LIMIT, choices), i = 0;
+    while (i < n && choices[i] != g_cfg.fps_limit)
+        i++;
+    fps_set_limit(choices[(i + 1) % n]);
+    options_menu_live_changed(OPT_FPS_LIMIT, true);
 }
 
 void fps_set_frame_callback(TzFrameCallback cb)
@@ -190,6 +199,21 @@ static float read_time_scale(void)
     return time_scale;
 }
 
+uint32_t fps_frame_number(void)
+{
+    return g_frame_number;
+}
+
+float fps_frame_ticks(void)
+{
+    return *g_update_time1;
+}
+
+uint32_t fps_logic_ticks(void)
+{
+    return g_bresenham_ticks;
+}
+
 /* Publish the current frame's duration to the game's float frame-time globals */
 static void write_frame_time_globals(void)
 {
@@ -201,6 +225,9 @@ static void write_frame_time_globals(void)
     *g_scaled_ft    = (float)(g_frame_dt * time_scale);
     *g_phys_ft      = (float)g_frame_dt;
 }
+
+/* Shortest frame the game is told about; also keeps Unlimited from dividing by almost nothing */
+#define MIN_FRAME_TIME (1.0 / 2000.0)
 
 /*
  * Replacement for calcFrameTime (0x0094e720).
@@ -218,6 +245,7 @@ static void __cdecl hook_calc_frame_time(void)
         return;
     }
 
+    g_frame_number++;
     if (g_frame_cb)
         g_frame_cb();
 
@@ -226,23 +254,19 @@ static void __cdecl hook_calc_frame_time(void)
     int64_t now = now_li.QuadPart;
 
     bool in_cutscene = fps_is_in_cutscene();
-    int target_fps = get_active_target_fps(in_cutscene);
-    if (target_fps <= 0)
-        target_fps = 60;
-
     double freq = (double)g_qpc_freq.QuadPart;
-    double dt_sec = (g_last_frame_qpc == 0) ? 1.0 / (double)target_fps
-                                            : (double)(now - g_last_frame_qpc) / freq;
+    double dt_sec = (g_last_frame_qpc == 0) ? 1.0 / 60.0
+                                           : (double)(now - g_last_frame_qpc) / freq;
     g_last_frame_qpc = now;
 
     /* Clamp delta to prevent div-by-zero or Alt-Tab/loading physics explosions.
      * Time added to a very short frame is taken off the next one, so jitter cannot speed the game up. */
-    if (dt_sec < (1.0 / 500.0))
+    if (dt_sec < MIN_FRAME_TIME)
     {
-        double added = (1.0 / 500.0) - dt_sec;
+        double added = MIN_FRAME_TIME - dt_sec;
         if (added < 0.010)
             g_last_frame_qpc += (int64_t)(added * freq);
-        dt_sec = 1.0 / 500.0;
+        dt_sec = MIN_FRAME_TIME;
     }
     if (dt_sec > (1.0 / 15.0))
         dt_sec = 1.0 / 15.0;
@@ -252,7 +276,7 @@ static void __cdecl hook_calc_frame_time(void)
     uint32_t accum_ticks;   /* Exact 60 Hz Bresenham ticks (may be 0 at >60 FPS) */
 
     bool stock_30 = (in_cutscene && g_cfg.cutscene_fps > 0) ? (g_cfg.cutscene_fps == 30)
-                                                            : (g_cfg.fps_mode == TZ_FPS_30);
+                                                            : (g_cfg.fps_limit == 30);
     if (stock_30)
     {
         /* Faithful stock 30 FPS mode */
@@ -264,7 +288,7 @@ static void __cdecl hook_calc_frame_time(void)
     }
     else
     {
-        /* 60 FPS and Variable: everything follows real elapsed time, so drops never slow the game */
+        /* Any other rate: everything follows real elapsed time, so drops never slow the game */
         ticks60 = dt_sec * 60.0;
         safe_int_step = 1;
 
@@ -349,36 +373,29 @@ static uint8_t __cdecl hook_main_frame_limiter(void)
     return 1;
 }
 
-/*
- * Native Graphics Options hooks for CONFIG_PROFILE_PARAMETER_ID_FRAMES_PER_SECOND (param_id == 2).
- * Wires Bandai Namco's stubbed 30/60/Variable config slot directly to our timing engine!
- */
+/* Config profile hooks: our own parameters are answered here, the rest goes to the game */
+#define PARAM_ID_PS_PAD 0x545A01 /* not a game id: our Lua code asks whether a PlayStation pad is in use */
+
 static int __cdecl hook_get_config_profile_int(void *ctx, int param_id)
 {
-    if (param_id == 2)
-        return (int)g_cfg.fps_mode;
+    if (param_id == PARAM_ID_PS_PAD)
+        return glyphs_playstation_wanted() ? 1 : 0;
+    int value;
+    if (options_menu_get(param_id, &value))
+        return value;
     return g_orig_get_cfg_int(ctx, param_id);
 }
 
 static void __cdecl hook_set_config_profile_int(void *ctx, int param_id, int reserved, int value)
 {
-    if (param_id == 2)
-    {
-        if (value < 0) value = 0;
-        if (value > 2) value = 2;
-        fps_set_mode((TzFpsMode)value, !autotest_is_active());
+    if (options_menu_set(param_id, value))
         return;
-    }
     g_orig_set_cfg_int(ctx, param_id, reserved, value);
 }
 
 /*
- * Native in-line Framerate option injector via Lua f_parser (0x00874720).
- *
- * MenuGraphicsSettingsList already has NBMAX_LIST_ITEM = 9 rows, and
- * TO12.CONFIG_PROFILE_PARAMETER_ID_FRAMES_PER_SECOND (2) is already registered in Lua.
- * When Lua loads MenuGraphicsSettingsCommon, we wrap its original compiled bytecode via
- * loadstring(...) and insert FRAMES_PER_SECOND right under VSync.
+ * Lua f_parser hook (0x00874720): the game's scripts arrive here as compiled chunks. A few are replaced by
+ * source that loads the original chunk with loadstring(...) and then changes what it defined.
  */
 typedef struct {
     size_t      n;
@@ -515,84 +532,47 @@ static bool build_wrapped_frame_script(const FrameCountingScript *fs, const uint
     return build_wrapped_lua(orig_luac, orig_len, head, tail);
 }
 
+/* The menu shows 9 rows at a time and scrolls, so it takes more parameters as they are */
 static bool build_wrapped_gfx_common_lua(const uint8_t *orig_luac, size_t orig_len)
 {
-    char var_label[64];
-    int cap_hz = g_cfg.variable_fps_cap;
-    if (cap_hz <= 0)
-    {
-        int dw = 0, dh = 0, dhz = 0;
-        tz_get_desktop_mode(&dw, &dh, &dhz);
-        if (dhz > 0)
-            cap_hz = dhz;
-    }
-    if (cap_hz > 0)
-        snprintf(var_label, sizeof(var_label), "Variable (%d Hz)", cap_hz);
-    else
-        snprintf(var_label, sizeof(var_label), "Variable (Uncapped)");
+    static char tail[8192];
+    return options_menu_build_lua(tail, sizeof(tail)) && build_wrapped_lua(orig_luac, orig_len, "", tail);
+}
 
-    static const char tail_fmt[] =
+/*
+ * Controls Settings names the pad with STR_MENU_KEYCONFIG_KEY_CONTROLLER_SET_X360 ("Xbox 360 Controller")
+ * whatever it is. GetControllerList() returns { keyboard, XInput pads..., DirectInput pads... } and is
+ * called for every redraw of the "Input" row, so the name is substituted there, only for the pad on our
+ * slot, and the row is redrawn when the player switches pads with the screen open.
+ */
+static bool build_wrapped_key_config_lua(const uint8_t *orig_luac, size_t orig_len)
+{
+    char tail[1536];
+    int n = snprintf(tail, sizeof(tail),
         "_tz_orig()\n"
-        "if MenuGraphicsSettingsCommon and MenuGraphicsSettingsCommon.new then\n"
-        "  local _orig_new = MenuGraphicsSettingsCommon.new\n"
-        "  MenuGraphicsSettingsCommon.new = function(...)\n"
-        "    local o = _orig_new(...)\n"
-        "    local _pord = o.GetParameterOrderDefine\n"
-        "    o.GetParameterOrderDefine = function(self)\n"
-        "      local t = _pord(self)\n"
-        "      for _, v in ipairs(t) do\n"
-        "        if v == \"FRAMES_PER_SECOND\" then return t end\n"
-        "      end\n"
-        "      table.insert(t, 3, \"FRAMES_PER_SECOND\")\n"
-        "      return t\n"
+        "local m = MenuKeyPCMain\n"
+        "if m and m.GetControllerList and m.OnUpdate then\n"
+        "  local function ps() return TO12.GetConfigProfileInt(0, %d, 0) == 1 end\n"
+        "  local list, update, shown = m.GetControllerList, m.OnUpdate, nil\n"
+        "  m.GetControllerList = function(self)\n"
+        "    local t = list(self)\n"
+        "    if ps() then\n"
+        "      local i = math.min(%d, TO12.GetXPadNum() + 1)\n"
+        "      if i > 1 and t[i] then t[i] = string.gsub(t[i], 'Xbox 360', 'DualSense') end\n"
         "    end\n"
-        "    local _proford = o.GetProfileOrderDefine\n"
-        "    o.GetProfileOrderDefine = function(self)\n"
-        "      local t = _proford(self)\n"
-        "      t.FRAMES_PER_SECOND = { \"FRAMES_PER_SECOND_30\", \"FRAMES_PER_SECOND_60\", \"FRAMES_PER_SECOND_VARIABLE\" }\n"
-        "      return t\n"
-        "    end\n"
-        "    local _pconst = o.GetParameterConstDefine\n"
-        "    o.GetParameterConstDefine = function(self)\n"
-        "      local t = _pconst(self)\n"
-        "      t.FRAMES_PER_SECOND = TO12.CONFIG_PROFILE_PARAMETER_ID_FRAMES_PER_SECOND\n"
-        "      return t\n"
-        "    end\n"
-        "    local _profconst = o.GetProfileConstDefine\n"
-        "    o.GetProfileConstDefine = function(self)\n"
-        "      local t = _profconst(self)\n"
-        "      t.FRAMES_PER_SECOND_30 = 0\n"
-        "      t.FRAMES_PER_SECOND_60 = 1\n"
-        "      t.FRAMES_PER_SECOND_VARIABLE = 2\n"
-        "      return t\n"
-        "    end\n"
-        "    local _pname = o.GetParameterNameDefine\n"
-        "    o.GetParameterNameDefine = function(self, a)\n"
-        "      local t = _pname(self, a)\n"
-        "      t.FRAMES_PER_SECOND = \"Framerate\"\n"
-        "      return t\n"
-        "    end\n"
-        "    local _profname = o.GetProfileNameDefine\n"
-        "    o.GetProfileNameDefine = function(self)\n"
-        "      local t = _profname(self)\n"
-        "      t.FRAMES_PER_SECOND_30 = \"30 FPS\"\n"
-        "      t.FRAMES_PER_SECOND_60 = \"60 FPS\"\n"
-        "      t.FRAMES_PER_SECOND_VARIABLE = \"%s\"\n"
-        "      return t\n"
-        "    end\n"
-        "    local _pexp = o.GetParameterExplanationDefine\n"
-        "    o.GetParameterExplanationDefine = function(self)\n"
-        "      local t = _pexp(self)\n"
-        "      t.FRAMES_PER_SECOND = \"Choose gameplay framerate target. Cutscenes follow gameplay FPS by default.\"\n"
-        "      return t\n"
-        "    end\n"
-        "    return o\n"
+        "    return t\n"
         "  end\n"
-        "end\n";
-
-    char tail[3072];
-    int tail_len = snprintf(tail, sizeof(tail), tail_fmt, var_label);
-    if (tail_len <= 0 || (size_t)tail_len >= sizeof(tail))
+        "  m.OnUpdate = function(self)\n"
+        "    local r = update(self)\n"
+        "    local now = ps()\n"
+        "    if shown ~= nil and shown ~= now and self.mList and self.mList.mListItem[2] then\n"
+        "      self.mList.mListItem[2]:DrawMe()\n"
+        "    end\n"
+        "    shown = now\n"
+        "    return r\n"
+        "  end\n"
+        "end\n", PARAM_ID_PS_PAD, g_cfg.dualsense_slot + 2);
+    if (n <= 0 || (size_t)n >= sizeof(tail))
         return false;
 
     return build_wrapped_lua(orig_luac, orig_len, "", tail);
@@ -612,8 +592,14 @@ static void __cdecl hook_lua_fparser(void *L, TZ_LuaSParser *p)
             {
                 wrapped = build_wrapped_gfx_common_lua(luac, ls->size);
                 if (wrapped)
-                    tz_log("fps: injected native Framerate option into MenuGraphicsSettingsCommon (%u bytes)",
+                    tz_log("fps: added the patch's rows to MenuGraphicsSettingsCommon (%u bytes)",
                            (unsigned)g_wrapped_len);
+            }
+            else if (strcmp(p->name, "MenuKeyPCMain") == 0)
+            {
+                wrapped = build_wrapped_key_config_lua(luac, ls->size);
+                if (wrapped)
+                    tz_log("fps: Controls Settings names the pad in use");
             }
             else if (g_cfg.fix_high_fps_logic)
             {
@@ -987,7 +973,7 @@ bool fps_init(void)
         tz_log("fps: hooked SetConfigProfileInt at %p", set_cfg_addr);
     }
 
-    /* 6. Hook Lua f_parser (0x00874720) to inject native Framerate row into Graphics Settings */
+    /* 6. Hook Lua f_parser (0x00874720) for the scripts we change */
     uint8_t *fparser_addr = (uint8_t *)mem_rebase(0x00874720u);
     if (fparser_addr[0] == 0x55 && fparser_addr[1] == 0x8B && fparser_addr[2] == 0xEC &&
         fparser_addr[3] == 0x83 && fparser_addr[4] == 0xE4 && fparser_addr[5] == 0xF8)
@@ -995,11 +981,11 @@ bool fps_init(void)
         g_orig_lua_fparser = (PFN_LuaFParser)mem_hook_trampoline(
             fparser_addr, 6, (void *)(uintptr_t)hook_lua_fparser
         );
-        tz_log("fps: hooked Lua f_parser at %p for native Graphics Settings Framerate option", (void *)fparser_addr);
+        tz_log("fps: hooked Lua f_parser at %p ", (void *)fparser_addr);
     }
 
-    tz_log("fps: initialized (mode=%d, gameplay_target=%d FPS, cutscene_fps=%d)",
-           (int)g_cfg.fps_mode, config_get_effective_gameplay_fps(), g_cfg.cutscene_fps);
+    tz_log("fps: initialized (limit=%d, cutscene_fps=%d)",
+           config_gameplay_fps(), g_cfg.cutscene_fps);
     return true;
 }
 

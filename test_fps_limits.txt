@@ -1,0 +1,113 @@
+# Every frame rate limit: measured rates, then the Framerate row stepped through its list.
+# REFRESH=120 ./run_test.sh test_fps_limits.txt shows Display following another display;
+# To go above the display rate, bypass the compositor's pacing:
+#   ENABLE_GAMESCOPE_WSI=0 DXVK_CONFIG='d3d9.presentInterval = 0' PRELUDE='vsync 0' ./run_test.sh test_fps_limits.txt
+autopad 0
+wait 9500
+# Confirm English audio
+key 40 150
+wait 2500
+# Skip intro video
+key 41 180
+wait 600
+key 40 180
+wait 2000
+# Dismiss PRESS ANY KEY
+key 40 180
+wait 1800
+# Graphics Settings, down to the Framerate row
+key 81 120
+wait 300
+key 81 120
+wait 300
+key 81 120
+wait 300
+key 40 180
+wait 1500
+key 81 120
+wait 300
+key 81 120
+wait 300
+fps 30
+wait 300
+shot 01_row_0.bmp
+key 79 120
+wait 350
+shot 01_row_1.bmp
+key 79 120
+wait 350
+shot 01_row_2.bmp
+key 79 120
+wait 350
+shot 01_row_3.bmp
+key 79 120
+wait 350
+shot 01_row_4.bmp
+key 79 120
+wait 350
+shot 01_row_5.bmp
+key 79 120
+wait 350
+shot 01_row_6.bmp
+key 79 120
+wait 350
+shot 01_row_7.bmp
+key 79 120
+wait 350
+shot 01_row_8.bmp
+key 79 120
+wait 350
+shot 01_row_9.bmp
+key 79 120
+wait 350
+stats after_row
+# Leave without keeping the change
+key 41 180
+wait 1000
+# Rates, from frame= and t= of each pair of STATS lines
+fps 30
+wait 700
+stats 30_from
+wait 3000
+stats 30_to
+fps 60
+wait 700
+stats 60_from
+wait 3000
+stats 60_to
+fps 90
+wait 700
+stats 90_from
+wait 3000
+stats 90_to
+fps 120
+wait 700
+stats 120_from
+wait 3000
+stats 120_to
+fps 144
+wait 700
+stats 144_from
+wait 3000
+stats 144_to
+fps 165
+wait 700
+stats 165_from
+wait 3000
+stats 165_to
+fps 240
+wait 700
+stats 240_from
+wait 3000
+stats 240_to
+fps display
+wait 700
+stats display_from
+wait 3000
+stats display_to
+fps unlimited
+wait 700
+stats unlimited_from
+wait 3000
+stats unlimited_to
+exit

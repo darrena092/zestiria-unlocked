@@ -1,8 +1,8 @@
 # New Game -> skip the opening movie -> first in-engine cutscene -> controls tutorial -> field.
 # Pick the configuration with PRELUDE and compare the FLAG/STATS lines between runs:
-#   TIMEOUT=130 PRELUDE=$'fps 2\ncutscenefps 30' ./run_test.sh test_cutscene.txt   (stock-speed reference)
-#   TIMEOUT=130 PRELUDE=$'fps 1\ncutscenefps 0'  ./run_test.sh test_cutscene.txt   (60 FPS)
-#   TIMEOUT=130 PRELUDE=$'fps 2\ncutscenefps 0'  ./run_test.sh test_cutscene.txt   (panel rate)
+#   TIMEOUT=130 PRELUDE=$'fps display\ncutscenefps 30' ./run_test.sh test_cutscene.txt   (stock-speed reference)
+#   TIMEOUT=130 PRELUDE=$'fps 60\ncutscenefps 0'  ./run_test.sh test_cutscene.txt   (60 FPS)
+#   TIMEOUT=130 PRELUDE=$'fps display\ncutscenefps 0'  ./run_test.sh test_cutscene.txt   (panel rate)
 # Cutscene: STATS[cut_start] to STATS[cut_end]. Never saves the game.
 padmode 1
 # Logos, then the audio language screen (flag 6 set, then clear)
@@ -62,14 +62,11 @@ stats cut_mid
 waitflag 32 1 30000
 stats cut_end
 wait 1500
-# Close the tutorial: the event ends (flag 20 clears) and the bars roll out
+# Close the tutorial: the event ends (flag 20 clears) and the bars go in one step
 pad A 180
 waitflag 20 0 10000
-wait 150
-shot 04_bars_out_150ms.bmp
-wait 150
-shot 05_bars_out_300ms.bmp
+shot 04_bars_off.bmp
 wait 1500
-shot 06_field.bmp
+shot 05_field.bmp
 stats field
 exit

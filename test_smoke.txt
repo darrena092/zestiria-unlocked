@@ -1,4 +1,4 @@
-# Headless smoke test: verify intro video, title screen, and 30/60/175 Hz pacing
+# Headless smoke test: verify intro video, title screen, and 30, 60 and display-rate pacing
 autopad 0
 wait 8000
 shot 01_intro.bmp
@@ -10,15 +10,15 @@ key 44 150
 wait 2000
 shot 02_title.bmp
 # Measure 30 FPS
-fps 0
+fps 30
 wait 1500
 stats mode_30fps
 # Measure 60 FPS
-fps 1
+fps 60
 wait 1500
 stats mode_60fps
-# Measure Variable (175 Hz)
-fps 2
+# Measure the display rate
+fps display
 wait 1500
-stats mode_175hz
+stats mode_display
 exit

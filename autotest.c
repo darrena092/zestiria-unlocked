@@ -75,7 +75,6 @@ typedef enum {
     CMD_CUTPILLAR,
     CMD_WAITFLAG,
     CMD_HUD,
-    CMD_MENUPILLAR,
     CMD_KEY,
     CMD_PAD,
     CMD_STICK,
@@ -83,6 +82,7 @@ typedef enum {
     CMD_STATS,
     CMD_PADMODE,
     CMD_GLYPHS,
+    CMD_RECORD,
     CMD_EXIT
 } CmdType;
 
@@ -401,6 +401,105 @@ static void capture_backbuffer(void *dev, const char *filename)
     ((PFN_Rel)(uintptr_t)bb_vt[2])(bb);
 }
 
+/* --- Frame recorder: each presented frame scaled down on the GPU and read back a few frames later, so
+ * the game keeps its speed, plus one CSV row per frame --- */
+#define REC_W    430
+#define REC_H    180
+#define REC_RING 4
+
+static bool   g_rec_on = false;
+static void  *g_rec_rt[REC_RING], *g_rec_sys[REC_RING];
+static HANDLE g_rec_raw = INVALID_HANDLE_VALUE;
+static FILE  *g_rec_csv = NULL;
+static uint32_t g_rec_n = 0;
+
+typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateRT)(void *dev, UINT w, UINT h, DWORD fmt, DWORD ms, DWORD msq, BOOL lockable, void **ppSurf, HANDLE *pShared);
+typedef HRESULT (STDMETHODCALLTYPE *PFN_StretchRect)(void *dev, void *src, const RECT *sr, void *dst, const RECT *dr, DWORD filter);
+
+static void record_start(void *dev)
+{
+    void **vt = *(void ***)dev;
+    for (int i = 0; i < REC_RING; i++)
+    {
+        if (!g_rec_rt[i] &&
+            (((PFN_CreateRT)(uintptr_t)vt[28])(dev, REC_W, REC_H, 22, 0, 0, FALSE, &g_rec_rt[i], NULL) != S_OK ||
+             ((PFN_CreateOffscreen)(uintptr_t)vt[36])(dev, REC_W, REC_H, 22, TZ_D3DPOOL_SYSTEMMEM, &g_rec_sys[i], NULL) != S_OK))
+        {
+            tz_log("autotest: record: cannot create surfaces");
+            return;
+        }
+    }
+    char path[MAX_PATH + 32];
+    snprintf(path, sizeof(path), "%s\\record.raw", g_out_dir);
+    g_rec_raw = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+    snprintf(path, sizeof(path), "%s\\record.csv", g_out_dir);
+    g_rec_csv = fopen(path, "w");
+    if (g_rec_raw == INVALID_HANDLE_VALUE || !g_rec_csv)
+        return;
+    fprintf(g_rec_csv, "n,t_ms,main_frame,ticks,frame_ticks,flags\n");
+    g_rec_n = 0;
+    g_rec_on = true;
+}
+
+static void record_read_back(void *dev, int i)
+{
+    void **vt = *(void ***)dev;
+    void **svt = *(void ***)g_rec_sys[i];
+    TZ_D3DLOCKED_RECT lr = { 0, NULL };
+    DWORD written;
+    static uint8_t frame[REC_W * REC_H * 4];
+    if (((PFN_GetRTData)(uintptr_t)vt[32])(dev, g_rec_rt[i], g_rec_sys[i]) == S_OK &&
+        ((PFN_SurfLockRect)(uintptr_t)svt[13])(g_rec_sys[i], &lr, NULL, TZ_D3DLOCK_READONLY) == S_OK)
+    {
+        for (int y = 0; y < REC_H; y++)
+            memcpy(frame + y * REC_W * 4, (uint8_t *)lr.pBits + y * lr.Pitch, REC_W * 4);
+        ((PFN_SurfUnlockRect)(uintptr_t)svt[14])(g_rec_sys[i]);
+    }
+    WriteFile(g_rec_raw, frame, sizeof(frame), &written, NULL);
+}
+
+static void record_frame(void *dev)
+{
+    void **vt = *(void ***)dev;
+    void *bb = NULL;
+    int i = (int)(g_rec_n % REC_RING);
+    if (g_rec_n >= REC_RING)
+        record_read_back(dev, i);
+    if (((PFN_GetBB)(uintptr_t)vt[18])(dev, 0, 0, 0, &bb) == S_OK && bb)
+    {
+        ((PFN_StretchRect)(uintptr_t)vt[34])(dev, bb, NULL, g_rec_rt[i], NULL, 2 /* linear */);
+        ((PFN_Rel)(uintptr_t)(*(void ***)bb)[2])(bb);
+    }
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    volatile uint8_t *gs = (volatile uint8_t *)mem_rebase(0x02130308u);
+    char flags[GS_FLAG_COUNT + 1];
+    for (int k = 0; k < GS_FLAG_COUNT; k++) flags[k] = gs[k] ? '1' : '0';
+    flags[GS_FLAG_COUNT] = '\0';
+    fprintf(g_rec_csv, "%u,%.3f,%u,%u,%.3f,f%s\n", g_rec_n,
+            (double)(now.QuadPart - g_clock_start_qpc) * 1000.0 / (double)freq.QuadPart, g_frame_count,
+            (unsigned)fps_logic_ticks(), fps_frame_ticks(), flags);
+    g_rec_n++;
+}
+
+static void record_stop(void)
+{
+    if (!g_rec_on)
+        return;
+    g_rec_on = false;
+    CloseHandle(g_rec_raw);
+    fclose(g_rec_csv);
+    tz_log("autotest: recorded %u frames (the last %d are not in the file)", g_rec_n, REC_RING);
+}
+
+static char g_language[8];
+
+static const char * __cdecl hook_get_language(void)
+{
+    return g_language;
+}
+
 static void parse_script(const char *script_path)
 {
     HANDLE f = CreateFileA(script_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -439,7 +538,9 @@ static void parse_script(const char *script_path)
                 }
                 else if (strcmp(op, "fps") == 0 && cnt >= 2)
                 {
-                    c->type = CMD_FPS; c->arg1 = atoi(a1); g_num_cmds++;
+                    /* fps <number>|display|unlimited, as FPSLimit in the INI (which is not changed) */
+                    c->type = CMD_FPS;
+                    if (config_parse_fps_limit(a1, &c->arg1)) g_num_cmds++;
                 }
                 else if (strcmp(op, "cutscenefps") == 0 && cnt >= 2)
                 {
@@ -462,10 +563,6 @@ static void parse_script(const char *script_path)
                 else if (strcmp(op, "hud") == 0 && cnt >= 2)
                 {
                     c->type = CMD_HUD; c->arg1 = (strcmp(a1, "centered") == 0) ? 1 : 0; g_num_cmds++;
-                }
-                else if (strcmp(op, "menupillar") == 0 && cnt >= 2)
-                {
-                    c->type = CMD_MENUPILLAR; c->arg1 = atoi(a1); g_num_cmds++;
                 }
                 else if (strcmp(op, "key") == 0 && cnt >= 2)
                 {
@@ -501,9 +598,27 @@ static void parse_script(const char *script_path)
                      * Scripts that walk with the keyboard need it off. */
                     g_cfg.auto_select_controller = atoi(a1) != 0;
                 }
+                else if (strcmp(op, "language") == 0 && cnt >= 2)
+                {
+                    /* Applies to the whole run: FRA, DEU, ... as in the game's LANG folder, in place of
+                     * the language Steam reports (0x0095e330) */
+                    snprintf(g_language, sizeof(g_language), "%s", a1);
+                    mem_install_jmp((void *)mem_rebase(0x0095e330u), (void *)(uintptr_t)hook_get_language, 5);
+                }
+                else if (strcmp(op, "vsync") == 0 && cnt >= 2)
+                {
+                    /* Applies to the whole run: the device is created with it */
+                    g_cfg.vsync_mode = atoi(a1) ? TZ_VSYNC_ON : TZ_VSYNC_OFF;
+                }
                 else if (strcmp(op, "glyphs") == 0 && cnt >= 2)
                 {
                     c->type = CMD_GLYPHS; c->arg1 = atoi(a1); g_num_cmds++;
+                }
+                else if (strcmp(op, "record") == 0 && cnt >= 2)
+                {
+                    /* record 1 ... record 0: every presented frame, small, to record.raw + record.csv
+                     * (see tools/find_glitches.py) */
+                    c->type = CMD_RECORD; c->arg1 = atoi(a1); g_num_cmds++;
                 }
                 else if (strcmp(op, "exit") == 0)
                 {
@@ -623,6 +738,9 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
         g_pad_busy = false;
     }
 
+    if (g_rec_on)
+        record_frame(d3d_device);
+
     if (g_force_pad_mode)
     {
         /* The control scheme the player would pick in Settings, without touching TOZ.cfg */
@@ -643,7 +761,7 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
         case CMD_WAIT:
             break;
         case CMD_FPS:
-            fps_set_mode((TzFpsMode)c->arg1, false);
+            fps_set_limit(c->arg1);
             g_cur_cmd++; g_cmd_started = false;
             return;
         case CMD_CUTSCENEFPS:
@@ -661,12 +779,7 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
         case CMD_WAITFLAG:
             break;
         case CMD_HUD:
-            if ((int)g_cfg.hud_mode != c->arg1)
-                ultrawide_toggle_hud_mode();
-            g_cur_cmd++; g_cmd_started = false;
-            return;
-        case CMD_MENUPILLAR:
-            g_cfg.menu_pillarbox = (c->arg1 != 0);
+            ultrawide_set_hud_mode((TzHudMode)c->arg1);
             g_cur_cmd++; g_cmd_started = false;
             return;
         case CMD_PADMODE:
@@ -711,13 +824,20 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
                 if (gs[i] && pos + 8 < sizeof(active_gs))
                     pos += (size_t)snprintf(active_gs + pos, sizeof(active_gs) - pos, "%s%d", pos ? "," : "", i);
             }
-            tz_log("autotest: STATS[%s] fps=%.1f mode=%d inCutscene=%d menuPillar=%d gs=[%s] t=%u ticks=%u frame=%u",
-                   c->text, g_measured_fps, (int)fps_get_mode(),
+            tz_log("autotest: STATS[%s] fps=%.1f limit=%d inCutscene=%d menuPillar=%d gs=[%s] t=%u ticks=%u frame=%u",
+                   c->text, g_measured_fps, g_cfg.fps_limit,
                    (int)fps_is_in_cutscene(), (int)ultrawide_is_menu_pillarbox_active(), active_gs,
                    script_clock_ms(), playtime_ticks(), g_frame_count);
             g_cur_cmd++; g_cmd_started = false;
             return;
         }
+        case CMD_RECORD:
+            if (c->arg1)
+                record_start(d3d_device);
+            else
+                record_stop();
+            g_cur_cmd++; g_cmd_started = false;
+            return;
         case CMD_EXIT:
             tz_log("autotest: script complete, asking the game to quit");
             /* The game's own quit flag, checked by its main loop at 0x0095c17c (menu Quit sets it at
