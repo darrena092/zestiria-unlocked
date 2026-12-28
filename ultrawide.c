@@ -99,6 +99,7 @@ typedef void (__cdecl *PFN_MatrixOrtho)(void *out, float left, float right, floa
 typedef void (__cdecl *PFN_ApplyGraphicsSettings)(void);
 typedef void (__cdecl *PFN_ReadGameConfig)(void);
 typedef void (__cdecl *PFN_StartDisplay)(void *params);
+typedef void (__attribute__((thiscall)) *PFN_UpdateActionPanel)(uint8_t *panel);
 typedef void (__stdcall *PFN_RenderNaviMap)(void *navi_map, void *params);
 
 typedef void * (WINAPI *PFN_BinkOpen)(const char *name, uint32_t flags);
@@ -108,6 +109,7 @@ static PFN_MatrixPerspectiveFov  g_orig_persp_fov      = NULL;
 static PFN_MatrixOrtho           g_orig_ortho          = NULL;
 static PFN_ApplyGraphicsSettings g_orig_apply_gfx      = NULL;
 static PFN_RenderNaviMap         g_orig_render_navimap = NULL;
+static PFN_UpdateActionPanel     g_orig_update_action_panel = NULL;
 static PFN_ReadGameConfig        g_orig_read_config    = NULL;
 static PFN_StartDisplay          g_orig_start_display  = NULL;
 
@@ -519,6 +521,15 @@ static void __cdecl hook_matrix_ortho(void *out, float left, float right, float 
     g_orig_ortho(out, left, right, bottom, top, nearZ, farZ);
 }
 
+/* How far the field map moves from its 16:9 place to the left edge of the screen */
+static float field_map_shift(void)
+{
+    if (!ultrawide_is_wide() || g_cfg.hud_mode != TZ_HUD_SPAN ||
+        ultrawide_is_pillarbox_active() || ultrawide_is_menu_pillarbox_active())
+        return 0.0f;
+    return (720.0f * get_active_aspect(NULL, NULL) - 1280.0f) * 0.5f;
+}
+
 static void __stdcall hook_render_navimap(void *navi_map, void *params)
 {
     if (!params)
@@ -529,25 +540,18 @@ static void __stdcall hook_render_navimap(void *navi_map, void *params)
 
     float *px = (float *)((uint8_t *)params + 0x10);
     float orig_x = *px;
-    bool shifted = false;
-
-    if (ultrawide_is_wide() && g_cfg.hud_mode == TZ_HUD_SPAN &&
-        !ultrawide_is_pillarbox_active() && !ultrawide_is_menu_pillarbox_active())
-    {
-        float actual_aspect = get_active_aspect(NULL, NULL);
-        if (orig_x < -100.0f)
-        {
-            /* Shift top-left field minimap from 16:9 left edge to 21:9 top-left corner */
-            float extra_half = (720.0f * actual_aspect - 1280.0f) * 0.5f;
-            *px = orig_x - extra_half;
-            shifted = true;
-        }
-    }
-
+    if (orig_x < -100.0f) /* the field's map at the left, not the full-screen one */
+        *px = orig_x - field_map_shift();
     g_orig_render_navimap(navi_map, params);
+    *px = orig_x;
+}
 
-    if (shifted)
-        *px = orig_x;
+/* The map actions under the field map. The panel has a matrix of its own; +0xc0 is the x of its place. */
+static void __attribute__((thiscall)) hook_update_action_panel(uint8_t *panel)
+{
+    uint8_t *impl = *(uint8_t **)(panel + 0x10);
+    *(float *)(impl + 0xc0) = -508.0f - field_map_shift();
+    g_orig_update_action_panel(panel);
 }
 
 /* The settings the game starts with, before it creates its window and device */
@@ -1081,6 +1085,16 @@ bool ultrawide_init(void)
                 nm, 6, (void *)(uintptr_t)hook_render_navimap
             );
             tz_log("ultrawide: hooked RenderNaviMap at %p for top-left ultrawide minimap", (void *)nm);
+        }
+
+        /* CPlayerActionPanel::Update, in the class's virtual function table */
+        void **panel_update = (void **)mem_rebase(0x00d6f82cu);
+        void *hook = (void *)(uintptr_t)hook_update_action_panel;
+        if (*panel_update == (void *)mem_rebase(0x00687080u) &&
+            *(float *)mem_rebase(0x00d98034u) == -508.0f)
+        {
+            g_orig_update_action_panel = (PFN_UpdateActionPanel)(uintptr_t)*panel_update;
+            mem_write(panel_update, &hook, sizeof(hook), false);
         }
 
         /* 6. Native 21:9 Area Map (RenderNaviMap aspect at 0x006711FD + CAreaMapTask gradients) */

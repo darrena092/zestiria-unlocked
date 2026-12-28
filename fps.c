@@ -71,6 +71,7 @@ static int64_t       g_last_frame_qpc = 0;
 static double        g_tick_accum     = 0.0;
 static double        g_ticks60        = 2.0; /* this frame's 60 Hz ticks and seconds, before timeScale */
 static double        g_frame_dt       = 1.0 / 30.0;
+static double        g_game_clock     = 0.0; /* seconds of game time in all frames before this one */
 static bool          g_timer_period_set = false;
 static TzFrameCallback g_frame_cb = NULL;
 static uint32_t      g_frame_number = 0;
@@ -245,6 +246,7 @@ static void __cdecl hook_calc_frame_time(void)
         return;
     }
 
+    g_game_clock += *g_scaled_ft;
     g_frame_number++;
     if (g_frame_cb)
         g_frame_cb();
@@ -375,11 +377,14 @@ static uint8_t __cdecl hook_main_frame_limiter(void)
 
 /* Config profile hooks: our own parameters are answered here, the rest goes to the game */
 #define PARAM_ID_PS_PAD 0x545A01 /* not a game id: our Lua code asks whether a PlayStation pad is in use */
+#define PARAM_ID_CLOCK  0x545A02 /* also ours: game time up to the start of this frame, in us, 30 bits */
 
 static int __cdecl hook_get_config_profile_int(void *ctx, int param_id)
 {
     if (param_id == PARAM_ID_PS_PAD)
         return glyphs_playstation_wanted() ? 1 : 0;
+    if (param_id == PARAM_ID_CLOCK)
+        return (int)((uint64_t)(g_game_clock * 1e6) & 0x3FFFFFFFu);
     int value;
     if (options_menu_get(param_id, &value))
         return value;
@@ -533,6 +538,74 @@ static bool build_wrapped_frame_script(const FrameCountingScript *fs, const uint
 }
 
 /*
+ * The walk/run animation in the field (NTS_MTR_DEFAULT_FIELD_PASS.OnUpdate) is blended by the character's
+ * speed: the distance it moved since the last update over TO12.GetFrameTime(). That distance was covered
+ * during the previous frame, so with frames of uneven length the speed was wrong, up to the point of
+ * showing the fast run's pose for a few frames after every long frame. It is then averaged over 3 updates,
+ * 0.1 s in the original game but nothing at 175 FPS.
+ *
+ * Here the distance is divided by the time that really passed, and the average covers 0.1 s: ours comes
+ * before the script's own, which adds two frames. At 30 FPS both are what the game did.
+ */
+static bool build_wrapped_field_motion(const uint8_t *orig_luac, size_t orig_len)
+{
+    char tail[2560];
+    int n = snprintf(tail, sizeof(tail),
+        "_tz_orig()\n"
+        "local m = NTS_MTR_DEFAULT_FIELD_PASS\n"
+        "if m and m.OnUpdate then\n"
+        "  local update, now = m.OnUpdate, nil\n"
+        "  local function average(s, speed)\n"
+        "    local v, d, time = s.speeds, s.times, s.time\n"
+        "    table.insert(v, 1, speed)\n"
+        "    table.insert(d, 1, time)\n"
+        "    local window = math.max(0.099 - 2 * time, time / 2)\n"
+        "    local left, sum, i = window, 0, 1\n"
+        "    while v[i] and left > 0 do\n"
+        "      local t = math.min(d[i], left)\n"
+        "      sum, left, i = sum + v[i] * t, left - t, i + 1\n"
+        "    end\n"
+        "    while v[i] do\n"
+        "      table.remove(v)\n"
+        "      table.remove(d)\n"
+        "    end\n"
+        "    return sum / (window - left)\n"
+        "  end\n"
+        "  local to12 = { GetFrameTime = function() return now.time end }\n"
+        "  local tl = { Max = function(speed, slowest)\n" /* its one use is on the speed */
+        "    now.slowest = slowest\n"
+        "    now.moved = true\n"
+        "    return average(now, TL.Max(speed, slowest))\n"
+        "  end }\n"
+        "  setmetatable(to12, { __index = function(_, k) return TO12[k] end })\n"
+        "  setmetatable(tl, { __index = function(_, k) return TL[k] end })\n"
+        "  setfenv(update, setmetatable({ TO12 = to12, TL = tl }, { __index = _G, __newindex = _G }))\n"
+        "  m.OnUpdate = function(self, ...)\n"
+        "    local s = self.mTzMotion\n"
+        "    if not s then\n"
+        "      s = { speeds = {}, times = {}, slowest = 200 }\n"
+        "      self.mTzMotion = s\n"
+        "    end\n"
+        "    local clock = TO12.GetConfigProfileInt(0, %d, 0)\n"
+        "    local time = s.clock and (clock - s.clock) %% 1073741824 / 1000000 or 0\n"
+        "    s.clock = clock\n"
+        "    s.time = time > 0 and time or math.max(TO12.GetFrameTime(), 0.0005)\n"
+        "    s.moved = false\n"
+        "    now = s\n"
+        "    update(self, ...)\n"
+        "    if not s.moved and average(s, s.slowest) > s.slowest * 1.01 then\n"
+        "      local h = self.mVelocityRateHistory\n" /* stopped for less than 0.1 s: the average has it */
+        "      if h and h[2] then h[1] = h[2] end\n"
+        "    end\n"
+        "  end\n"
+        "end\n", PARAM_ID_CLOCK);
+    if (n <= 0 || (size_t)n >= sizeof(tail))
+        return false;
+
+    return build_wrapped_lua(orig_luac, orig_len, "", tail);
+}
+
+/*
  * Controls Settings names the pad with STR_MENU_KEYCONFIG_KEY_CONTROLLER_SET_X360 ("Xbox 360 Controller")
  * whatever it is. GetControllerList() returns { keyboard, XInput pads..., DirectInput pads... } and is
  * called for every redraw of the "Input" row, so the name is substituted there, only for the pad on our
@@ -593,6 +666,12 @@ static void __cdecl hook_lua_fparser(void *L, TZ_LuaSParser *p)
                 wrapped = build_wrapped_key_config_lua(luac, ls->size);
                 if (wrapped)
                     tz_log("fps: Controls Settings names the pad in use");
+            }
+            else if (g_cfg.fix_high_fps_logic && strcmp(p->name, "NTS_MTR_DEFAULT_FIELD_PASS") == 0)
+            {
+                wrapped = build_wrapped_field_motion(luac, ls->size);
+                if (wrapped)
+                    tz_log("fps: walk/run animation follows the real speed");
             }
             else if (g_cfg.fix_high_fps_logic)
             {
