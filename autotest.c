@@ -915,6 +915,8 @@ static void scroll_on_frame(void)
  *   probe.fps(n)          change the frame rate limit (0 = unlimited)
  *   probe.hitch(ms)       make this frame longer by sleeping once
  *   probe.shot(name)      take a screenshot
+ *   probe.pad(name, ms)   hold a pad button, as the "pad" command does
+ *   probe.stick(x, y, ms) hold the left stick, as the "stick" command does
  *   probe.spawn(f)        run another coroutine next to this one
  *
  * The exe has no exported Lua API and the compiler gave its functions custom calling conventions:
@@ -946,6 +948,8 @@ static const char g_lua_prelude[] =
     "function p.fps(n) put('!fps ' .. n) end\n"
     "function p.hitch(ms) put('!hitch ' .. ms) end\n"
     "function p.shot(name) put('!shot ' .. name) end\n"
+    "function p.pad(name, ms) put('!pad ' .. (ms or 150) .. ' ' .. name) end\n"
+    "function p.stick(x, y, ms) put(string.format('!stick %d %d %d', x, y, ms)) end\n"
     "function p.spawn(f) table.insert(p.tasks, coroutine.create(f)) end\n"
     "function p.tick(now, frame)\n"
     "  p.now, p.frame = now, frame\n"
@@ -1096,6 +1100,30 @@ void autotest_on_frame_time(void)
             fps_set_limit(atoi(line + 5));
         else if (strncmp(line, "!hitch ", 7) == 0)
             hitch = atoi(line + 7);
+        else if (strncmp(line, "!pad ", 5) == 0)
+        {
+            int ms = atoi(line + 5);
+            const char *name = strchr(line + 5, ' ');
+            int buttons = name ? parse_pad_button(name + 1) : 0;
+            g_pad_buttons = (WORD)(buttons & 0xFFFF);
+            g_pad_lt = (buttons & PAD_LT) ? 255 : 0;
+            g_pad_rt = (buttons & PAD_RT) ? 255 : 0;
+            g_pad_packet++;
+            g_pad_busy = true;
+            g_pad_until_tick = GetTickCount() + (DWORD)ms;
+        }
+        else if (strncmp(line, "!stick ", 7) == 0)
+        {
+            int x = 0, y = 0, ms = 0;
+            if (sscanf(line + 7, "%d %d %d", &x, &y, &ms) == 3)
+            {
+                g_pad_lx = (SHORT)x;
+                g_pad_ly = (SHORT)y;
+                g_pad_packet++;
+                g_pad_busy = true;
+                g_pad_until_tick = GetTickCount() + (DWORD)ms;
+            }
+        }
         else if (strncmp(line, "!shot ", 6) == 0)
         {
             snprintf(g_lua_shot, sizeof(g_lua_shot), "%s", line + 6);
