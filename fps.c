@@ -600,6 +600,66 @@ static bool build_wrapped_frame_script(const FrameCountingScript *fs, const uint
 }
 
 /*
+ * Gimmick scripts that turn the frame rate into a number for something else.
+ *
+ * The dungeon gimmicks share GimmickFunction, which knows about frame rates: GetFps() is 60 / ticks in this
+ * frame and ConvertFrame(f) is f * GetFps() / 60, the number of frames that f ticks take. That is right
+ * where it is used to count frames. A few callers pass the result on as if it were still the stock game's
+ * 30, and with the real frame rate their numbers grow with it:
+ *  - FadeoutBlack / FadeoutWhite give ConvertFrame(f) to TO12.Fade.Out, which takes ticks: a fade-out
+ *    lasts fps/30 times too long (60 ticks: 0.5 s in the stock game, 2.9 s at 175 FPS).
+ *  - The fire shrine's lift starts its arrival SPEED * ConvertFrame(180) from the floor and then moves for
+ *    at most 180 ticks: 450 units in the stock game, about 2,600 at 175 FPS, of which it covers 900 and
+ *    stops, leaving the player in the shaft.
+ *  - Pendrago's turn-back fades and waits for GetFps() ticks (17 s for 1.8 s), and the falls in Cambria
+ *    Caverns use (ticks / GetFps())^2 for the height, which shrinks to 3% at 175 FPS.
+ * The listed functions get an environment in which GimmickFunction answers these calls with the stock
+ * game's numbers: ConvertFrame(f) = f / 2, and for the second kind GetFps() = 30 as well. Everything else
+ * they ask GimmickFunction, such as Get1Frame() for their loops, is the real thing.
+ */
+typedef struct {
+    const char *chunk;   /* Lua chunk name; also the global table its functions live in */
+    const char *funcs;   /* Lua list of function names */
+    bool        fps30;   /* GetFps() = 30 too, not only ConvertFrame(f) = f / 2 */
+} StockRateScript;
+
+static const StockRateScript g_stock_rate_scripts[] = {
+    { "GimmickFunction",          "'FadeoutBlack','FadeoutWhite'",             false },
+    { "TO12_MAP_IGR_LIFT",        "'Task_MovePlayer_Out','Task_MoveObject_Out'", false },
+    { "TO12_MAP_TOW_PDC_GIMMICK", "'StayBack'",                                true  },
+    { "MAP_DUN07_CBR_GIMROCK",    "'AnimationTouchDown','AnimationCrack'",     true  },
+    { "MAP_DUN07_CBR_EVEFLOOR",   "'AnimationTouchDown','AnimationCrack'",     true  },
+};
+
+static bool build_wrapped_stock_rate(const StockRateScript *rs, const uint8_t *orig_luac, size_t orig_len)
+{
+    static const char head[] =
+        "if not rawget(_G, '_tz_rate') then\n"
+        "  local function env(over)\n"
+        "    local gf = setmetatable(over, { __index = function(_, k) return GimmickFunction[k] end })\n"
+        "    return setmetatable({ GimmickFunction = gf }, { __index = _G, __newindex = _G })\n"
+        "  end\n"
+        "  local function half(_, f) return f / 2 end\n"
+        "  rawset(_G, '_tz_rate', {\n"
+        "    half = env({ ConvertFrame = half }),\n"
+        "    fps30 = env({ ConvertFrame = half, GetFps = function() return 30 end }) })\n"
+        "end\n";
+
+    char tail[512];
+    int n = snprintf(tail, sizeof(tail),
+                     "_tz_orig()\n"
+                     "for _, n in ipairs({ %s }) do\n"
+                     "  local f = %s[n]\n"
+                     "  if type(f) == 'function' then setfenv(f, _tz_rate.%s) end\n"
+                     "end\n",
+                     rs->funcs, rs->chunk, rs->fps30 ? "fps30" : "half");
+    if (n <= 0 || (size_t)n >= sizeof(tail))
+        return false;
+
+    return build_wrapped_lua(orig_luac, orig_len, head, tail);
+}
+
+/*
  * The walk/run animation in the field (NTS_MTR_DEFAULT_FIELD_PASS.OnUpdate) is blended by the character's
  * speed: the distance it moved since the last update over TO12.GetFrameTime(). That distance was covered
  * during the previous frame, so with frames of uneven length the speed was wrong, up to the point of
@@ -745,6 +805,15 @@ static void __cdecl hook_lua_fparser(void *L, TZ_LuaSParser *p)
                     wrapped = build_wrapped_frame_script(&g_frame_scripts[k], luac, ls->size);
                     if (wrapped)
                         tz_log("fps: made frame-counting script %s follow real time", p->name);
+                    break;
+                }
+                for (size_t k = 0; !wrapped && k < sizeof(g_stock_rate_scripts) / sizeof(g_stock_rate_scripts[0]); k++)
+                {
+                    if (strcmp(p->name, g_stock_rate_scripts[k].chunk) != 0)
+                        continue;
+                    wrapped = build_wrapped_stock_rate(&g_stock_rate_scripts[k], luac, ls->size);
+                    if (wrapped)
+                        tz_log("fps: gimmick script %s gets the stock game's frame numbers", p->name);
                     break;
                 }
             }
