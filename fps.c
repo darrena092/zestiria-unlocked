@@ -587,8 +587,8 @@ static bool build_wrapped_lua(const uint8_t *orig_luac, size_t orig_len, const c
  * Only functions that do nothing but count or step by frames are listed. Left alone: anything that
  * polls button presses (a press lasts one frame, so it could be missed: TO12Discovery.Find,
  * TO12BattleEvent.ViewSystemBook), anything that has to ask for something every frame (the VisitCommon
- * of save and warp points keeps their prompt up) and the Move_Pos_* walkers, which feed the character
- * controller a velocity every frame.
+ * of save and warp points keeps their prompt up). The Move_Pos_* walkers need more than this: see
+ * g_walker_scripts.
  */
 typedef struct {
     const char *chunk;  /* Lua chunk name; also the global table its functions live in */
@@ -618,8 +618,11 @@ static const char g_gate_head[] =
     "if not rawget(_G, '_tz_env') then\n"
     "  local raw, run = coroutine.yield, coroutine.running\n"
     "  local acc = setmetatable({}, { __mode = 'k' })\n"
+    "  local paced = setmetatable({}, { __mode = 'k' })\n"
+    "  rawset(_G, '_tz_paced', paced)\n"
     "  local function gate(...)\n"
     "    local c = run()\n"
+    "    if c and paced[c] then return raw(...) end\n"
     "    local a = c and acc[c] or 0\n"
     "    repeat\n"
     "      raw(...)\n"
@@ -669,6 +672,8 @@ static const StockRateScript g_stock_rate_scripts[] = {
     /* GimmickFunction's own idea of the frame: its callers read it once and then loop with it, so one
      * long frame at that moment made a whole move run up to 12 times too fast */
     { "GimmickFunction",          "'Get1Frame','GetFps'",                      "steady" },
+    /* The simplest scripted walk works out its step per frame once, from the first frame's length */
+    { "TO12_PlayerControl",       "'Move_Pos_Base'",                           "steady" },
 };
 
 static const char g_rate_head[] =
@@ -683,7 +688,87 @@ static const char g_rate_head[] =
     "    half = env({ GimmickFunction = stand_in('GimmickFunction', { ConvertFrame = half }) }),\n"
     "    fps30 = env({ GimmickFunction = stand_in('GimmickFunction',\n"
     "                  { ConvertFrame = half, GetFps = function() return 30 end }) }),\n"
-    "    steady = env({ TO12 = stand_in('TO12', { GetUpdateTime = typical }) }) })\n"
+    "    steady = env({ TO12 = stand_in('TO12', { GetUpdateTime = typical,\n"
+    "                  GetFrameTime = function() return typical() / 60 end }) }) })\n"
+    "end\n";
+
+/*
+ * Scripted walks in events (Move_Pos_Stop, Move_Pos_SmoothDelay and the NPC and party versions all end up in
+ * the functions listed here; 180 of the 498 event scripts use one).
+ *
+ * A walker is a loop that runs once per frame: it turns the character a step, hands the character
+ * controller a velocity with Walk(v), and yields. Three things in it depend on the frame rate:
+ *  - It brakes by 5% per pass, so the slow-down from a run took 0.16 s and 40 units at 175 FPS instead of
+ *    1 s and 250 units, and the character walked the rest: a second late over 600 units.
+ *  - Its walking speed is worked out with the first frame's length and later divided by the current
+ *    frame's. A long first frame (events start on one) sent the character to its mark at up to 4,800
+ *    units a second, seven times a run.
+ *  - Every fourth pass it gives up if the character has hardly moved. Four passes are 4/30 s in the stock
+ *    game but 17 ms at 240 FPS, less than one of our fixed 1/60 s collision steps: walks ended where they
+ *    began (3 in 20 at 200 FPS, 5 in 12 unlimited, and after any long frame).
+ * So a walker gets what the stock game gave it: its loop runs once per 1/30 s, TO12.GetFrameTime() is
+ * 1/30 inside it, and the turn coroutine it steps itself is not held back a second time. Walk(v) only
+ * lasts for one controller step, so on the frames in between the last velocity is handed over again and
+ * the character keeps moving every frame.
+ */
+static const FrameCountingScript g_walker_scripts[] = {
+    { "TO12_PlayerControl",            "'Move_Pos_SmoothDelay_AddSpeed'" },
+    { "TO12_NpcControl",               "'Move_Pos_SmoothDelay_NPC_SelectSpeed'" },
+    { "SUB_001_100_070_010_PF_Script", "'Move_Pos_SmoothDelay_PF'" },   /* its own copy of the NPC walker */
+};
+
+static const char g_walk_head[] =
+    "if not rawget(_G, '_tz_walk') then\n"
+    "  local raw, run, create = coroutine.yield, coroutine.running, coroutine.create\n"
+    "  local acc = setmetatable({}, { __mode = 'k' })\n"
+    "  local last = setmetatable({}, { __mode = 'k' })\n"   /* coroutine -> { character, velocity } */
+    "  local function gate(...)\n"
+    "    local c = run()\n"
+    "    local a = c and acc[c] or 0\n"
+    "    while true do\n"
+    "      raw(...)\n"
+    "      a = a + TO12.GetFrameRealTime() * 60\n"
+    "      if a > 1.98 then break end\n"
+    "      local w = c and last[c]\n"
+    "      if w then w[1]:Walk(w[2]) end\n"
+    "    end\n"
+    "    a = a - 2\n"
+    "    if a > 2 then a = 2 end\n"
+    "    if c then acc[c] = a last[c] = nil end\n"
+    "  end\n"
+    "  local function stand_in(real)\n"                     /* the character, noting each Walk(v) */
+    "    return setmetatable({}, { __index = function(t, k)\n"
+    "      local f = real[k]\n"
+    "      local kind = type(f)\n"
+    "      if kind ~= 'function' and kind ~= 'userdata' then return f end\n"
+    "      local m\n"
+    "      if k == 'Walk' then\n"
+    "        m = function(_, v, ...)\n"
+    "          local c = run()\n"
+    "          if c and select('#', ...) == 0 then last[c] = { real, v } end\n"
+    "          return f(real, v, ...)\n"
+    "        end\n"
+    "      else\n"
+    "        m = function(_, ...) return f(real, ...) end\n"
+    "      end\n"
+    "      rawset(t, k, m)\n"
+    "      return m\n"
+    "    end })\n"
+    "  end\n"
+    "  local util = setmetatable({ Get_Obj2Component = function(obj, kind)\n"
+    "    local c, n = TO12_EventUtillty.Get_Obj2Component(obj, kind)\n"
+    "    if c and kind == 'CollisionCharacter' then c = stand_in(c) end\n"
+    "    return c, n\n"
+    "  end }, { __index = function(_, k) return TO12_EventUtillty[k] end })\n"
+    "  rawset(_G, '_tz_walk', setmetatable({\n"
+    "    coroutine = setmetatable({ yield = gate, create = function(f)\n"
+    "      local co = create(f)\n"
+    "      _tz_paced[co] = true\n"
+    "      return co\n"
+    "    end }, { __index = coroutine }),\n"
+    "    TO12 = setmetatable({ GetFrameTime = function() return 1 / 30 end },\n"
+    "                        { __index = function(_, k) return TO12[k] end }),\n"
+    "    TO12_EventUtillty = util }, { __index = _G, __newindex = _G }))\n"
     "end\n";
 
 static bool append_setfenv(char *tail, size_t size, size_t *used, const char *funcs, const char *chunk, const char *env)
@@ -707,10 +792,10 @@ static bool append_rate_setfenv(char *tail, size_t size, size_t *used, const Sto
     return append_setfenv(tail, size, used, rs->funcs, rs->chunk, env);
 }
 
-/* Wraps a chunk that has rows in g_frame_scripts or g_stock_rate_scripts; false if it has none */
+/* Wraps a chunk that has rows in g_frame_scripts, g_stock_rate_scripts or g_walker_scripts; false if none */
 static bool build_wrapped_script_envs(const char *chunk, const uint8_t *orig_luac, size_t orig_len)
 {
-    static char head[sizeof(g_gate_head) + sizeof(g_rate_head)];
+    static char head[sizeof(g_gate_head) + sizeof(g_rate_head) + sizeof(g_walk_head)];
     char tail[2048];
     size_t used = 0;
     bool any = false, whole = false;
@@ -725,6 +810,9 @@ static bool build_wrapped_script_envs(const char *chunk, const uint8_t *orig_lua
     }
     for (size_t k = 0; k < sizeof(g_stock_rate_scripts) / sizeof(g_stock_rate_scripts[0]); k++)
         if (strcmp(chunk, g_stock_rate_scripts[k].chunk) == 0)
+            any = true;
+    for (size_t k = 0; k < sizeof(g_walker_scripts) / sizeof(g_walker_scripts[0]); k++)
+        if (strcmp(chunk, g_walker_scripts[k].chunk) == 0)
             any = true;
     if (!any)
         return false;
@@ -746,7 +834,15 @@ static bool build_wrapped_script_envs(const char *chunk, const uint8_t *orig_lua
             return false;
     }
 
-    snprintf(head, sizeof(head), "%s%s", g_gate_head, g_rate_head);
+    for (size_t k = 0; k < sizeof(g_walker_scripts) / sizeof(g_walker_scripts[0]); k++)
+    {
+        const FrameCountingScript *ws = &g_walker_scripts[k];
+        if (strcmp(chunk, ws->chunk) == 0 &&
+            !append_setfenv(tail, sizeof(tail), &used, ws->funcs, ws->chunk, "_tz_walk"))
+            return false;
+    }
+
+    snprintf(head, sizeof(head), "%s%s%s", g_gate_head, g_rate_head, g_walk_head);
     return build_wrapped_lua(orig_luac, orig_len, head, tail);
 }
 
