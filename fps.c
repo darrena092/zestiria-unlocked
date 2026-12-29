@@ -78,6 +78,38 @@ static double        g_frame_dt       = 1.0 / 30.0;
 static double        g_game_clock     = 0.0; /* seconds of game time in all frames before this one */
 static bool          g_timer_period_set = false;
 static TzFrameCallback g_frame_cb = NULL;
+
+/* The length of a typical recent frame in 60 Hz ticks: the median of the last frames, so that one long
+ * frame does not show. For scripts that read the frame length once and then count with it. */
+#define TYPICAL_FRAMES 31
+static float g_recent_ticks[TYPICAL_FRAMES];
+static int   g_recent_count = 0, g_recent_next = 0;
+
+static void note_frame_ticks(double ticks60)
+{
+    g_recent_ticks[g_recent_next] = (float)ticks60;
+    g_recent_next = (g_recent_next + 1) % TYPICAL_FRAMES;
+    if (g_recent_count < TYPICAL_FRAMES)
+        g_recent_count++;
+}
+
+static double typical_frame_ticks(void)
+{
+    float sorted[TYPICAL_FRAMES];
+    int n = g_recent_count;
+    if (n == 0)
+        return g_ticks60;
+    memcpy(sorted, g_recent_ticks, sizeof(sorted));
+    for (int i = 1; i < n; i++)
+    {
+        float v = sorted[i];
+        int j = i;
+        for (; j > 0 && sorted[j - 1] > v; j--)
+            sorted[j] = sorted[j - 1];
+        sorted[j] = v;
+    }
+    return sorted[n / 2];
+}
 static uint32_t      g_frame_number = 0;
 
 /* Trampolines for native Graphics Options Get/SetConfigProfileInt */
@@ -184,6 +216,7 @@ void fps_set_limit(int limit)
 {
     g_cfg.fps_limit = limit;
     g_tick_accum = 0.0;
+    g_recent_count = g_recent_next = 0; /* frames at the old rate say nothing about the new one */
 
     char name[32];
     fps_limit_name(limit, name, sizeof(name));
@@ -380,6 +413,7 @@ static void __cdecl hook_calc_frame_time(void)
 
     g_ticks60  = ticks60;
     g_frame_dt = dt_sec;
+    note_frame_ticks(ticks60);
     write_frame_time_globals();
     autotest_on_frame_time();
 }
@@ -444,6 +478,9 @@ static uint8_t __cdecl hook_main_frame_limiter(void)
 /* Config profile hooks: our own parameters are answered here, the rest goes to the game */
 #define PARAM_ID_PS_PAD 0x545A01 /* not a game id: our Lua code asks whether a PlayStation pad is in use */
 #define PARAM_ID_CLOCK  0x545A02 /* also ours: game time up to the start of this frame, in us, 30 bits */
+#define PARAM_ID_TYPICAL_TICKS 0x545A03 /* also ours: a typical recent frame in ticks x timeScale, x 65536 */
+#define TZ_STR2(x) #x
+#define TZ_STR(x) TZ_STR2(x)
 
 static int __cdecl hook_get_config_profile_int(void *ctx, int param_id)
 {
@@ -451,6 +488,8 @@ static int __cdecl hook_get_config_profile_int(void *ctx, int param_id)
         return glyphs_playstation_wanted() ? 1 : 0;
     if (param_id == PARAM_ID_CLOCK)
         return (int)((uint64_t)(g_game_clock * 1e6) & 0x3FFFFFFFu);
+    if (param_id == PARAM_ID_TYPICAL_TICKS)
+        return (int)(typical_frame_ticks() * (double)read_time_scale() * 65536.0);
     int value;
     if (options_menu_get(param_id, &value))
         return value;
@@ -616,28 +655,35 @@ static const char g_gate_head[] =
 typedef struct {
     const char *chunk;   /* Lua chunk name; also the global table its functions live in */
     const char *funcs;   /* Lua list of function names */
-    bool        fps30;   /* GetFps() = 30 too, not only ConvertFrame(f) = f / 2 */
+    const char *env;     /* "half": ConvertFrame(f) = f / 2; "fps30": GetFps() = 30 as well;
+                            "steady": the frame length it reads is a typical recent frame's */
 } StockRateScript;
 
 static const StockRateScript g_stock_rate_scripts[] = {
-    { "GimmickFunction",          "'FadeoutBlack','FadeoutWhite'",             false },
-    { "TO12_MAP_IGR_LIFT",        "'Task_MovePlayer_Out','Task_MoveObject_Out'", false },
-    { "TO12_MAP_TOW_PDC_GIMMICK", "'StayBack'",                                true  },
-    { "MAP_DUN07_CBR_GIMROCK",    "'AnimationTouchDown','AnimationCrack'",     true  },
-    { "MAP_DUN07_CBR_EVEFLOOR",   "'AnimationTouchDown','AnimationCrack'",     true  },
-    { "TO12_MGS_D00_MIN_BTL_EVENT", "'Escape_Minotauros'",                     true  }, /* a fade of 600 / GetFps() frames */
+    { "GimmickFunction",          "'FadeoutBlack','FadeoutWhite'",             "half" },
+    { "TO12_MAP_IGR_LIFT",        "'Task_MovePlayer_Out','Task_MoveObject_Out'", "half" },
+    { "TO12_MAP_TOW_PDC_GIMMICK", "'StayBack'",                                "fps30" },
+    { "MAP_DUN07_CBR_GIMROCK",    "'AnimationTouchDown','AnimationCrack'",     "fps30" },
+    { "MAP_DUN07_CBR_EVEFLOOR",   "'AnimationTouchDown','AnimationCrack'",     "fps30" },
+    { "TO12_MGS_D00_MIN_BTL_EVENT", "'Escape_Minotauros'",                     "fps30" }, /* a fade of 600 / GetFps() frames */
+    /* GimmickFunction's own idea of the frame: its callers read it once and then loop with it, so one
+     * long frame at that moment made a whole move run up to 12 times too fast */
+    { "GimmickFunction",          "'Get1Frame','GetFps'",                      "steady" },
 };
 
 static const char g_rate_head[] =
     "if not rawget(_G, '_tz_rate') then\n"
-    "  local function env(over)\n"
-    "    local gf = setmetatable(over, { __index = function(_, k) return GimmickFunction[k] end })\n"
-    "    return setmetatable({ GimmickFunction = gf }, { __index = _G, __newindex = _G })\n"
+    "  local function stand_in(name, over)\n"
+    "    return setmetatable(over, { __index = function(_, k) return _G[name][k] end })\n"
     "  end\n"
+    "  local function env(t) return setmetatable(t, { __index = _G, __newindex = _G }) end\n"
     "  local function half(_, f) return f / 2 end\n"
+    "  local function typical() return TO12.GetConfigProfileInt(0, " TZ_STR(PARAM_ID_TYPICAL_TICKS) ", 0) / 65536 end\n"
     "  rawset(_G, '_tz_rate', {\n"
-    "    half = env({ ConvertFrame = half }),\n"
-    "    fps30 = env({ ConvertFrame = half, GetFps = function() return 30 end }) })\n"
+    "    half = env({ GimmickFunction = stand_in('GimmickFunction', { ConvertFrame = half }) }),\n"
+    "    fps30 = env({ GimmickFunction = stand_in('GimmickFunction',\n"
+    "                  { ConvertFrame = half, GetFps = function() return 30 end }) }),\n"
+    "    steady = env({ TO12 = stand_in('TO12', { GetUpdateTime = typical }) }) })\n"
     "end\n";
 
 static bool append_setfenv(char *tail, size_t size, size_t *used, const char *funcs, const char *chunk, const char *env)
@@ -652,6 +698,13 @@ static bool append_setfenv(char *tail, size_t size, size_t *used, const char *fu
         return false;
     *used += (size_t)n;
     return true;
+}
+
+static bool append_rate_setfenv(char *tail, size_t size, size_t *used, const StockRateScript *rs)
+{
+    char env[32];
+    snprintf(env, sizeof(env), "_tz_rate.%s", rs->env);
+    return append_setfenv(tail, size, used, rs->funcs, rs->chunk, env);
 }
 
 /* Wraps a chunk that has rows in g_frame_scripts or g_stock_rate_scripts; false if it has none */
@@ -689,7 +742,7 @@ static bool build_wrapped_script_envs(const char *chunk, const uint8_t *orig_lua
     {
         const StockRateScript *rs = &g_stock_rate_scripts[k];
         if (strcmp(chunk, rs->chunk) == 0 &&
-            !append_setfenv(tail, sizeof(tail), &used, rs->funcs, rs->chunk, rs->fps30 ? "_tz_rate.fps30" : "_tz_rate.half"))
+            !append_rate_setfenv(tail, sizeof(tail), &used, rs))
             return false;
     }
 
