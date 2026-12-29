@@ -1,0 +1,55 @@
+# The game's text scroller with placeholder text, on the title menu, at each frame rate.
+# Every "text scroller moved" line should show the same units/s, also when the rate changes on the way.
+# A movie file name as a third argument to textscroll makes it scroll along with that movie.
+#   TIMEOUT=140 ./run_test.sh test_textscroll.txt
+padmode 1
+cutscenefps 0
+vsync 0
+# Logos, audio language, intro movie, PRESS ANY KEY: see test_cutscene.txt
+waitflag 6 1 30000
+waitflag 6 0 30000
+wait 1000
+pad A 150
+waitflag 33 1 10000
+wait 1500
+pad START 180
+waitflag 33 0 100000
+waitflag 31 1 5000
+waitflag 31 0 10000
+wait 1500
+pad A 180
+wait 3000
+# The D-pad keeps the title screen from starting its own movie
+fps 30
+wait 1000
+textscroll 1 9
+wait 6000
+pad DOWN 100
+wait 6000
+fps 60
+wait 1000
+textscroll 1 9
+wait 6000
+pad DOWN 100
+wait 6000
+fps 175
+wait 1000
+textscroll 1 9
+wait 6000
+pad DOWN 100
+wait 6000
+fps unlimited
+wait 1000
+textscroll 1 9
+wait 6000
+pad DOWN 100
+wait 6000
+# From 175 to 60 while it scrolls
+fps 175
+wait 1000
+textscroll 1 9
+wait 5000
+fps 60
+pad DOWN 100
+wait 7000
+exit

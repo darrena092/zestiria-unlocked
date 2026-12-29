@@ -42,6 +42,7 @@ static volatile uint8_t  *g_in_cutscene     = NULL; /* 0x0213031c */
 static CRITICAL_SECTION  *g_timescale_cs    = NULL; /* 0x0213e940 */
 static volatile uintptr_t *g_timescale_end  = NULL; /* 0x0213e95c */
 static volatile int64_t  *g_main_wait_qpc   = NULL; /* 0x02130948 */
+static volatile uint32_t *g_movie_state     = NULL; /* 0x00ee886c: 0 none, 1 stopped, 2 playing, 3 paused */
 
 /* Helper function inside main-thread limiter (0x00993260) */
 typedef void (*PFN_Void)(void);
@@ -135,6 +136,32 @@ __attribute__((naked)) static void movie_accum_stub(void)
     );
 }
 
+/*
+ * The text scroller (update 0x0061cc50) turns its times from seconds into frames with 60 / timestep, read
+ * in the one frame that sets it up, then moves by a fixed distance per frame. One long frame at that moment
+ * (it has just read its text) made it scroll many times too fast, and so did the rate rising later on.
+ * Its frames are now always the original 1/30 s ones, and each frame moves it by the time that passed.
+ * Next to a movie it converts from 30 to the movie's rate itself, and a frame is one of the movie's.
+ */
+static const float g_scroll_step = 2.0f;
+static const float g_scroll_frames_per_tick = 0.5f;
+
+/* Replaces `fld [esi+0x34]; sub ecx, [esi+0x78]; fstp [ebp-8]` (0x0061fb43): the distance to move the text
+ * this frame, now times g_float_timestep / 2. Changes ECX as the original does, and nothing else. */
+__attribute__((naked)) static void scroll_distance_stub(void)
+{
+    __asm__ __volatile__(
+        "flds 0x34(%%esi)\n\t"
+        "fmuls %[ft]\n\t"
+        "fmuls %[per_tick]\n\t"
+        "subl 0x78(%%esi), %%ecx\n\t"
+        "fstps -8(%%ebp)\n\t"
+        "ret\n\t"
+        :
+        : [ft] "m" (g_float_timestep), [per_tick] "m" (g_scroll_frames_per_tick)
+    );
+}
+
 bool fps_is_in_cutscene(void)
 {
     if (!g_in_cutscene)
@@ -183,6 +210,40 @@ void fps_cycle_limit(void)
 void fps_set_frame_callback(TzFrameCallback cb)
 {
     g_frame_cb = cb;
+}
+
+/*
+ * A pre-rendered movie sets the pace itself: while one plays, the game draws one frame per movie frame
+ * (the render thread sits in BinkWait at 0x00622adb), whatever the limit. The movies are 24 FPS, but the
+ * event running alongside, which shows the subtitles (0x005717a0), was timed against the original fixed
+ * step of 2 ticks per frame: its clock is the movie's frame number times 2. In real time it gets 2.5 ticks
+ * per movie frame and the subtitles run ahead of the speech, 20 seconds after 80. So a frame counts as
+ * 2 ticks while a movie plays. A paused movie does not hold frames back; that is ordinary real time.
+ */
+#define MOVIE_PLAYING 2
+
+static bool movie_sets_pace(void)
+{
+    return g_movie_state && *g_movie_state == MOVIE_PLAYING;
+}
+
+/* The movie state has no other users here, so make sure it is what we think: the game's own
+ * "is a movie open" check (0x00621870) starts with mov ecx, [0x00ee886c]; xor al, al; cmp ecx, 2 */
+static void find_movie_state(void)
+{
+    const uint8_t *check = (const uint8_t *)mem_rebase(0x00621870u);
+    uint32_t state_va = (uint32_t)mem_rebase(0x00ee886cu);
+    uint8_t expected[11] = { 0x8B, 0x0D, 0, 0, 0, 0, 0x32, 0xC0, 0x83, 0xF9, MOVIE_PLAYING };
+    memcpy(expected + 2, &state_va, 4);
+    if (memcmp(check, expected, sizeof(expected)) == 0)
+    {
+        g_movie_state = (volatile uint32_t *)(uintptr_t)state_va;
+        tz_log("fps: movie subtitles follow the movie's frames (state at 0x00EE886C)");
+    }
+    else
+    {
+        tz_log("fps: WARNING - movie state check mismatch, subtitles in movies will run ahead");
+    }
 }
 
 /* Live in-game timeScale (hitstop/pause/slow-mo): top of a stack protected by the game's CS */
@@ -279,9 +340,9 @@ static void __cdecl hook_calc_frame_time(void)
 
     bool stock_30 = (in_cutscene && g_cfg.cutscene_fps > 0) ? (g_cfg.cutscene_fps == 30)
                                                             : (g_cfg.fps_limit == 30);
-    if (stock_30)
+    if (stock_30 || movie_sets_pace())
     {
-        /* Faithful stock 30 FPS mode */
+        /* Faithful stock 30 FPS mode, and the step the events behind movies were timed with */
         ticks60       = 2.0;
         dt_sec        = 1.0 / 30.0;
         safe_int_step = 2;
@@ -891,6 +952,33 @@ static void patch_high_fps_timestep_sites(uintptr_t timestep2_addr)
         tz_log("fps: WARNING - event flash movie sites mismatch, skipping");
     }
 
+    /* Text scroller: 60 / timestep becomes 60 / 2 in its set-up (0x0061dca0), its conversion to the movie's
+     * rate (0x0061fa9c) and its clock (0x0061cfb9), and the distance follows real time (all or none).
+     * The first three were `fild [0x0217b468]`, already turned into `fld [g_float_timestep]` above. */
+    static const uint32_t scroll_step_vas[] = { 0x0061dca0u, 0x0061fa9cu, 0x0061cfb9u };
+    static const uint8_t scroll_dist_orig[9] = { 0xD9, 0x46, 0x34, 0x2B, 0x4E, 0x78, 0xD9, 0x5D, 0xF8 };
+    uint8_t *scroll_dist = (uint8_t *)mem_rebase(0x0061fb43u);
+    bool scroll_ok = memcmp(scroll_dist, scroll_dist_orig, sizeof(scroll_dist_orig)) == 0;
+    for (size_t k = 0; k < sizeof(scroll_step_vas) / sizeof(scroll_step_vas[0]); k++)
+    {
+        const uint8_t *p = (const uint8_t *)mem_rebase(scroll_step_vas[k]);
+        uint32_t imm = 0;
+        memcpy(&imm, p + 2, 4);
+        if (p[0] != 0xD9 || p[1] != 0x05 || imm != float_u32)
+            scroll_ok = false;
+    }
+    if (scroll_ok && mem_install_call(scroll_dist, (void *)(uintptr_t)scroll_distance_stub, sizeof(scroll_dist_orig)))
+    {
+        uint32_t step_u32 = (uint32_t)(uintptr_t)&g_scroll_step;
+        for (size_t k = 0; k < sizeof(scroll_step_vas) / sizeof(scroll_step_vas[0]); k++)
+            mem_write((uint8_t *)mem_rebase(scroll_step_vas[k]) + 2, &step_u32, 4, true);
+        tz_log("fps: text scroller follows real time (0x0061DCA0, 0x0061FA9C, 0x0061CFB9, 0x0061FB43)");
+    }
+    else
+    {
+        tz_log("fps: WARNING - text scroller sites mismatch, skipping");
+    }
+
     /* Fix CCharacterController::updateAction hardcoded 1/30.0f (0x00d97fa8)
      * at 0x006ae0d0 (field) and 0x006ea2a5 (battle/AI) -> redirect operand to
      * g_scaled_ft (0x021308c0 = dt_sec * timeScale). Never mutates .rdata! */
@@ -954,6 +1042,8 @@ bool fps_init(void)
     g_phys_ft         = (volatile float    *)mem_rebase(0x00d562d8u);
     g_in_cutscene     = (volatile uint8_t  *)mem_rebase(0x0213031cu);
     g_main_wait_qpc   = (volatile int64_t  *)mem_rebase(0x02130948u);
+
+    find_movie_state();
 
     /* Unprotect .rdata float once (frameTimePhys has 1 xref in Bullet Physics) */
     mem_make_writable((void *)g_phys_ft, sizeof(float));

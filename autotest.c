@@ -83,6 +83,7 @@ typedef enum {
     CMD_PADMODE,
     CMD_GLYPHS,
     CMD_RECORD,
+    CMD_TEXTSCROLL,
     CMD_EXIT
 } CmdType;
 
@@ -620,6 +621,13 @@ static void parse_script(const char *script_path)
                      * (see tools/find_glitches.py) */
                     c->type = CMD_RECORD; c->arg1 = atoi(a1); g_num_cmds++;
                 }
+                else if (strcmp(op, "textscroll") == 0 && cnt >= 3)
+                {
+                    /* textscroll <start s> <end s> [movie file]: the game's text scroller with placeholder text */
+                    c->type = CMD_TEXTSCROLL; c->arg1 = atoi(a1); c->arg2 = atoi(a2);
+                    snprintf(c->text, sizeof(c->text), "%s", a3);
+                    g_num_cmds++;
+                }
                 else if (strcmp(op, "exit") == 0)
                 {
                     c->type = CMD_EXIT; g_num_cmds++;
@@ -692,11 +700,139 @@ static void log_flag_changes(void)
     }
 }
 
+/*
+ * The game's text scroller (object at [0x021307c8]), started without any of the game's text: its list of
+ * lines (+0x78) is filled with placeholders and it is put in the state (+0x10 = 3) where it reads them.
+ * The start and end times are in seconds; a movie name makes it scroll along with that movie.
+ */
+#define SCROLL_LINES 40
+#define SCROLL_READ  3
+#define SCROLL_MOVES 5
+
+typedef struct {
+    union { char text[16]; const char *ptr; } u;
+    uint32_t size;
+    uint32_t capacity;
+    uint32_t pad;
+} TZ_GameString; /* the game's std::string: 0x1c bytes, text over 15 characters is at ptr */
+
+static volatile LONG g_scroll_request = 0;
+static int           g_scroll_start_s = 0;
+static int           g_scroll_end_s   = 0;
+static char          g_scroll_movie[64];
+
+static void scroll_add_line(uint8_t *obj, const char *text)
+{
+    TZ_GameString str;
+    memset(&str, 0, sizeof(str));
+    str.size = (uint32_t)strlen(text);
+    str.capacity = str.size < 16 ? 15 : str.size;
+    if (str.size < 16)
+        memcpy(str.u.text, text, str.size + 1);
+    else
+        str.u.ptr = text;
+
+    /* vector<string>::push_back (0x004807d0): ECX = string, EDI = vector */
+    uint32_t fn = (uint32_t)mem_rebase(0x004807d0u);
+    TZ_GameString *arg = &str;
+    __asm__ __volatile__("call *%%eax" : "+a"(fn), "+c"(arg) : "D"(obj + 0x78) : "edx", "memory", "cc");
+}
+
+static void scroll_start(uint8_t *obj)
+{
+    char line[96];
+    snprintf(line, sizeof(line), "<Credit start=%d end=%d back_latency=1 play_bgm=-1 stop_bgm=-1/>",
+             g_scroll_start_s, g_scroll_end_s);
+    scroll_add_line(obj, line);
+    for (int i = 1; i <= SCROLL_LINES; i++)
+    {
+        snprintf(line, sizeof(line), "Line %d", i);
+        scroll_add_line(obj, line);
+    }
+
+    /* string::assign (0x00409670): the movie to play, empty for none */
+    typedef void *(__attribute__((thiscall)) *PFN_Assign)(void *str, const char *text, uint32_t len);
+    PFN_Assign assign = (PFN_Assign)mem_rebase(0x00409670u);
+    assign(obj + 0x5c, g_scroll_movie, (uint32_t)strlen(g_scroll_movie));
+
+    *(volatile uint32_t *)(obj + 0x10) = SCROLL_READ;
+}
+
+/* Main thread, every frame: starts the scroller on request, and logs its speed once when it ends */
+static void scroll_on_frame(void)
+{
+    static bool   placed = false, moving = false; /* lines have a position; it has changed */
+    static double t_first, t_last, t_window, slowest, fastest;
+    static float  y_first, y_last, y_window;
+    static uint32_t frame_first;
+
+    uint8_t *obj = *(uint8_t **)mem_rebase(0x021307c8u);
+    if (!obj)
+        return;
+    uint32_t state = *(volatile uint32_t *)(obj + 0x10);
+    if (state == 0 && InterlockedExchange(&g_scroll_request, 0))
+    {
+        tz_log("autotest: starting the text scroller, %d s to %d s, movie=%s", g_scroll_start_s,
+               g_scroll_end_s, g_scroll_movie[0] ? g_scroll_movie : "none");
+        placed = moving = false;
+        scroll_start(obj);
+        return;
+    }
+
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    double t = (double)now.QuadPart / (double)freq.QuadPart;
+
+    /* Lines are 0x34 bytes at +0x48; +0x14 of a line is its position (x, y) */
+    uint8_t *lines = *(uint8_t **)(obj + 0x48);
+    const float *pos = state == SCROLL_MOVES && lines ? *(const float **)(lines + 0x14) : NULL;
+    if (pos)
+    {
+        float y = pos[1];
+        if (!placed)
+        {
+            placed = true;
+            y_first = y;
+        }
+        else if (!moving && y != y_first)
+        {
+            moving = true;
+            t_first = t_window = t_last;
+            y_window = y_first;
+            slowest = 1e9;
+            fastest = 0.0;
+            frame_first = g_frame_count;
+        }
+        if (moving && t - t_window >= 0.5)
+        {
+            double speed = (y - y_window) / (t - t_window);
+            if (speed < slowest) slowest = speed;
+            if (speed > fastest) fastest = speed;
+            t_window = t;
+            y_window = y;
+        }
+        y_last = y;
+        t_last = t;
+    }
+    else if (moving && state == 0)
+    {
+        moving = false;
+        double took = t_last - t_first;
+        if (fastest == 0.0) /* over before the first half second */
+            slowest = fastest = (y_last - y_first) / took;
+        tz_log("autotest: text scroller moved %.1f units in %.2f s = %.2f units/s "
+               "(%.2f to %.2f over half seconds), %.1f fps", y_last - y_first, took, (y_last - y_first) / took,
+               slowest, fastest, (g_frame_count - frame_first) / took);
+    }
+}
+
 void autotest_on_frame(void)
 {
     if (!g_active)
         return;
     g_frame_count++;
+    scroll_on_frame();
     log_flag_changes();
     if (!g_sdl_hooked)
         try_hook_sdl();
@@ -836,6 +972,13 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
                 record_start(d3d_device);
             else
                 record_stop();
+            g_cur_cmd++; g_cmd_started = false;
+            return;
+        case CMD_TEXTSCROLL:
+            g_scroll_start_s = c->arg1;
+            g_scroll_end_s   = c->arg2;
+            snprintf(g_scroll_movie, sizeof(g_scroll_movie), "%.63s", c->text);
+            InterlockedExchange(&g_scroll_request, 1);
             g_cur_cmd++; g_cmd_started = false;
             return;
         case CMD_EXIT:
