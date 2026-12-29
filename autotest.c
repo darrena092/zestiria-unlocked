@@ -84,6 +84,8 @@ typedef enum {
     CMD_GLYPHS,
     CMD_RECORD,
     CMD_TEXTSCROLL,
+    CMD_LUA,
+    CMD_LUAWAIT,
     CMD_EXIT
 } CmdType;
 
@@ -628,6 +630,19 @@ static void parse_script(const char *script_path)
                     snprintf(c->text, sizeof(c->text), "%s", a3);
                     g_num_cmds++;
                 }
+                else if (strcmp(op, "lua") == 0 && cnt >= 2)
+                {
+                    /* lua <file>: run a Lua file inside the game (see "Lua probe" below); the file is
+                     * looked up next to the script */
+                    c->type = CMD_LUA;
+                    snprintf(c->text, sizeof(c->text), "%s", a1);
+                    g_num_cmds++;
+                }
+                else if (strcmp(op, "luawait") == 0 && cnt >= 2)
+                {
+                    /* luawait <timeout ms>: until every Lua probe has returned */
+                    c->type = CMD_LUAWAIT; c->arg1 = atoi(a1); g_num_cmds++;
+                }
                 else if (strcmp(op, "exit") == 0)
                 {
                     c->type = CMD_EXIT; g_num_cmds++;
@@ -642,6 +657,61 @@ static void parse_script(const char *script_path)
     tz_log("autotest: loaded %d commands from %s", g_num_cmds, script_path);
 }
 
+static char g_script_dir[MAX_PATH];
+
+/*
+ * Test saves (TZ_AUTOTEST_SAVE, run_test.sh SAVE=...).
+ *
+ * The game reads its saves through Steam's ISteamRemoteStorage, which only lists the files Steam itself
+ * put in the save folder: a file added there by hand never shows up in the load list, and the player's
+ * own saves are not ours to replace. So while a test save is set, every read of a .to12sav file returns
+ * the test save's bytes instead: each slot of the load list is the test save, whichever one is picked.
+ * SteamRemoteStorage() is the import at 0x00cb28b8 (null until Steam is initialised); FileRead(name,
+ * data, size) is entry 1 of the interface's table (the game calls it as [vtable+4], e.g. at 0x00528xxx).
+ */
+typedef void *(__cdecl *PFN_SteamRemoteStorage)(void);
+typedef int32_t (__attribute__((thiscall)) *PFN_SteamFileRead)(void *self, const char *name, void *data, int32_t size);
+
+static char              g_test_save[MAX_PATH];
+static bool              g_test_save_hooked = false;
+static PFN_SteamFileRead g_orig_file_read = NULL;
+
+static int32_t __attribute__((thiscall)) hook_steam_file_read(void *self, const char *name, void *data, int32_t size)
+{
+    size_t len = name ? strlen(name) : 0;
+    if (len > 8 && _stricmp(name + len - 8, ".to12sav") == 0 && data && size > 0)
+    {
+        HANDLE f = CreateFileA(g_test_save, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE)
+        {
+            DWORD got = 0;
+            ReadFile(f, data, (DWORD)size, &got, NULL);
+            CloseHandle(f);
+            tz_log("autotest: %s read as the test save (%lu bytes)", name, (unsigned long)got);
+            return (int32_t)got;
+        }
+        tz_log("autotest: WARNING - cannot open the test save %s", g_test_save);
+    }
+    return g_orig_file_read(self, name, data, size);
+}
+
+static void try_hook_test_save(void)
+{
+    PFN_SteamRemoteStorage get = *(PFN_SteamRemoteStorage *)mem_rebase(0x00cb28b8u);
+    void *storage = get ? get() : NULL;
+    if (!storage)
+        return;
+
+    void **table = *(void ***)storage;
+    void *hook = (void *)(uintptr_t)hook_steam_file_read;
+    g_orig_file_read = (PFN_SteamFileRead)(uintptr_t)table[1];
+    g_test_save_hooked = true; /* one attempt */
+    if (mem_write(&table[1], &hook, sizeof(hook), false))
+        tz_log("autotest: every save slot reads as the test save %s", g_test_save);
+    else
+        tz_log("autotest: WARNING - could not hook Steam's FileRead, the test save is not used");
+}
+
 void autotest_init(void)
 {
     char script_path[MAX_PATH] = {0};
@@ -652,6 +722,15 @@ void autotest_init(void)
     DWORD dn = GetEnvironmentVariableA("TZ_AUTOTEST_DIR", g_out_dir, sizeof(g_out_dir));
     if (dn == 0 || dn >= sizeof(g_out_dir))
         snprintf(g_out_dir, sizeof(g_out_dir), "%s", tz_get_dll_dir());
+
+    snprintf(g_script_dir, sizeof(g_script_dir), "%s", script_path);
+    char *slash = strrchr(g_script_dir, '\\');
+    if (slash)
+        slash[1] = '\0';
+
+    DWORD sn = GetEnvironmentVariableA("TZ_AUTOTEST_SAVE", g_test_save, sizeof(g_test_save));
+    if (sn == 0 || sn >= sizeof(g_test_save))
+        g_test_save[0] = '\0';
 
     g_active = true;
     memset(g_synth_keys, 0, sizeof(g_synth_keys));
@@ -827,6 +906,209 @@ static void scroll_on_frame(void)
     }
 }
 
+/*
+ * Lua probe (test only): runs Lua files in the game's own Lua state, on the main thread, right after the
+ * frame's time has been measured. A file is the body of a function run as a coroutine that is resumed once
+ * per frame. It can use everything the game's scripts can, plus the global `probe`:
+ *   probe.log(fmt, ...)   one line in tz_patch.log
+ *   probe.now, probe.frame   wall clock in seconds and frame number at the start of this frame
+ *   probe.fps(n)          change the frame rate limit (0 = unlimited)
+ *   probe.hitch(ms)       make this frame longer by sleeping once
+ *   probe.shot(name)      take a screenshot
+ *   probe.spawn(f)        run another coroutine next to this one
+ *
+ * The exe has no exported Lua API and the compiler gave its functions custom calling conventions:
+ *   luaL_loadbuffer (0x0085fe30): EAX = chunk name, EDX = L, stack = buffer, size; returns the status
+ *   luaD_pcall      (0x00874630): EAX = L, EDX = error function (0), stack = f_call (0x00860940),
+ *                                 { function, results }, saved top; returns the status
+ * lua_State: +0x04 type (one byte), +0x08 top, +0x10 global state, +0x20 stack. The main thread is at +0x70
+ * of the global state, a value is 16 bytes with its type at +8, and a string's length and text are at +0x0c
+ * and +0x10.
+ */
+#define LUA_TT_STRING 4
+#define LUA_TT_THREAD 8
+
+static uint8_t *volatile g_lua        = NULL; /* main lua_State */
+static volatile LONG     g_lua_busy   = 0;    /* probes requested or running */
+static volatile LONG     g_lua_request = 0;
+static char              g_lua_file[128];
+static char              g_lua_shot[128];
+static volatile LONG     g_lua_shot_request = 0;
+
+static const char g_lua_prelude[] =
+    "local p = { now = 0, frame = 0, tasks = {}, out = {} }\n"
+    "rawset(_G, 'probe', p)\n"
+    "local function put(s) p.out[#p.out + 1] = s end\n"
+    "function p.log(f, ...)\n"
+    "  local ok, s = pcall(string.format, f, ...)\n"
+    "  put(' ' .. tostring(s))\n"
+    "end\n"
+    "function p.fps(n) put('!fps ' .. n) end\n"
+    "function p.hitch(ms) put('!hitch ' .. ms) end\n"
+    "function p.shot(name) put('!shot ' .. name) end\n"
+    "function p.spawn(f) table.insert(p.tasks, coroutine.create(f)) end\n"
+    "function p.tick(now, frame)\n"
+    "  p.now, p.frame = now, frame\n"
+    "  local i = 1\n"
+    "  while p.tasks[i] do\n"
+    "    local ok, err = coroutine.resume(p.tasks[i])\n"
+    "    if not ok then p.log('ERROR %s', tostring(err)) end\n"
+    "    if coroutine.status(p.tasks[i]) == 'dead' then table.remove(p.tasks, i) else i = i + 1 end\n"
+    "  end\n"
+    "  local s = table.concat(p.out, '\\n')\n"
+    "  p.out = {}\n"
+    "  return #p.tasks .. '\\n' .. s\n"
+    "end\n";
+
+void autotest_note_lua_state(void *lua_state)
+{
+    if (!g_active || g_lua || !lua_state)
+        return;
+    uint8_t *global = *(uint8_t **)((uint8_t *)lua_state + 0x10);
+    uint8_t *thread = *(uint8_t **)(global + 0x70);
+    if (thread[4] != LUA_TT_THREAD || *(uint8_t **)(thread + 0x10) != global)
+    {
+        tz_log("autotest: this does not look like a Lua state, no Lua probe");
+        return;
+    }
+    tz_log("autotest: Lua state %p, main thread %p, OS thread %lu", lua_state, (void *)thread, GetCurrentThreadId());
+    g_lua = thread;
+}
+
+/* Runs source text; returns the string it returned or its error message, valid until the next call */
+static const char *lua_run(const char *name, const char *source, size_t size, bool *ok)
+{
+    static char result[65536];
+    uint8_t *L = g_lua;
+    uint32_t load_fn = (uint32_t)mem_rebase(0x0085fe30u), call_fn = (uint32_t)mem_rebase(0x00874630u);
+    uint32_t f_call = (uint32_t)mem_rebase(0x00860940u);
+    uint8_t **top = (uint8_t **)(L + 0x08);
+    ptrdiff_t base = *top - *(uint8_t **)(L + 0x20);
+    int status;
+    uint32_t edx = (uint32_t)L;
+
+    __asm__ __volatile__(
+        "pushl %[size]\n\tpushl %[src]\n\tcall *%[fn]\n\taddl $8, %%esp"
+        : "=a"(status), "+d"(edx)
+        : "0"(name), [size] "S"(size), [src] "D"(source), [fn] "b"(load_fn)
+        : "ecx", "memory", "cc");
+
+    if (status == 0)
+    {
+        struct { uint8_t *func; int results; } call = { *top - 16, 1 };
+        uint32_t args[3] = { f_call, (uint32_t)&call, (uint32_t)(call.func - *(uint8_t **)(L + 0x20)) };
+        edx = 0;
+        __asm__ __volatile__(
+            "pushl 8(%%esi)\n\tpushl 4(%%esi)\n\tpushl (%%esi)\n\tcall *%[fn]\n\taddl $12, %%esp"
+            : "=a"(status), "+d"(edx)
+            : "0"(L), "S"(args), [fn] "b"(call_fn)
+            : "ecx", "memory", "cc");
+    }
+
+    *ok = status == 0;
+    result[0] = '\0';
+    uint8_t *value = *top - 16;
+    if (*(uint32_t *)(value + 8) == LUA_TT_STRING)
+    {
+        uint8_t *str = *(uint8_t **)value;
+        size_t len = *(uint32_t *)(str + 0x0c);
+        if (len >= sizeof(result))
+            len = sizeof(result) - 1;
+        memcpy(result, str + 0x10, len);
+        result[len] = '\0';
+    }
+    *top = *(uint8_t **)(L + 0x20) + base;
+    return result;
+}
+
+static void lua_start_file(void)
+{
+    char path[MAX_PATH + 128];
+    static char source[65536];
+    static const char open[] = "probe.spawn(function() ", close[] = "\nend)";
+    snprintf(path, sizeof(path), "%s%s", g_script_dir, g_lua_file);
+
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD size = 0;
+    if (f == INVALID_HANDLE_VALUE)
+    {
+        tz_log("autotest: cannot open Lua file %s", path);
+        return;
+    }
+    memcpy(source, open, sizeof(open) - 1);
+    ReadFile(f, source + sizeof(open) - 1, sizeof(source) - sizeof(open) - sizeof(close), &size, NULL);
+    CloseHandle(f);
+    size += sizeof(open) - 1;
+    memcpy(source + size, close, sizeof(close));
+
+    bool ok;
+    const char *err = lua_run(g_lua_file, source, size + sizeof(close) - 1, &ok);
+    tz_log("autotest: Lua file %s %s%s", g_lua_file, ok ? "started" : "FAILED: ", ok ? "" : err);
+}
+
+/* Main thread, every frame, once the frame's time is known */
+void autotest_on_frame_time(void)
+{
+    static bool prepared = false;
+    if (!g_active || !g_lua || !g_lua_busy)
+        return;
+
+    bool ok;
+    if (!prepared)
+    {
+        prepared = true;
+        const char *err = lua_run("probe", g_lua_prelude, sizeof(g_lua_prelude) - 1, &ok);
+        tz_log("autotest: Lua probe on OS thread %lu %s%s", GetCurrentThreadId(), ok ? "ready" : "FAILED: ",
+               ok ? "" : err);
+    }
+    bool started = InterlockedExchange(&g_lua_request, 0) != 0;
+    if (started)
+        lua_start_file();
+
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    if (g_clock_start_qpc == 0)
+        g_clock_start_qpc = now.QuadPart;
+    char call[96];
+    int n = snprintf(call, sizeof(call), "return probe.tick(%.6f, %u)",
+                     (double)(now.QuadPart - g_clock_start_qpc) / (double)freq.QuadPart, g_frame_count);
+    char *line = (char *)lua_run("tick", call, (size_t)n, &ok);
+    if (!ok)
+    {
+        tz_log("autotest: Lua probe stopped: %s", line);
+        InterlockedExchange(&g_lua_busy, 0);
+        return;
+    }
+
+    int running = atoi(line);
+    int hitch = 0;
+    line = strchr(line, '\n');
+    while (line)
+    {
+        line++;
+        char *end = strchr(line, '\n');
+        if (end)
+            *end = '\0';
+        if (line[0] == ' ')
+            tz_log("probe:%s", line);
+        else if (strncmp(line, "!fps ", 5) == 0)
+            fps_set_limit(atoi(line + 5));
+        else if (strncmp(line, "!hitch ", 7) == 0)
+            hitch = atoi(line + 7);
+        else if (strncmp(line, "!shot ", 6) == 0)
+        {
+            snprintf(g_lua_shot, sizeof(g_lua_shot), "%s", line + 6);
+            InterlockedExchange(&g_lua_shot_request, 1);
+        }
+        line = end;
+    }
+    if (hitch > 0)
+        Sleep((DWORD)hitch);
+    if (running == 0 && !g_lua_request)
+        InterlockedExchange(&g_lua_busy, 0);
+}
+
 void autotest_on_frame(void)
 {
     if (!g_active)
@@ -836,6 +1118,8 @@ void autotest_on_frame(void)
     log_flag_changes();
     if (!g_sdl_hooked)
         try_hook_sdl();
+    if (g_test_save[0] && !g_test_save_hooked)
+        try_hook_test_save();
 }
 
 void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
@@ -882,6 +1166,9 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
         /* The control scheme the player would pick in Settings, without touching TOZ.cfg */
         pad_scheme_select_controller();
     }
+
+    if (InterlockedExchange(&g_lua_shot_request, 0))
+        capture_backbuffer(d3d_device, g_lua_shot);
 
     if (g_cur_cmd >= g_num_cmds)
         return;
@@ -981,6 +1268,14 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
             InterlockedExchange(&g_scroll_request, 1);
             g_cur_cmd++; g_cmd_started = false;
             return;
+        case CMD_LUA:
+            snprintf(g_lua_file, sizeof(g_lua_file), "%.127s", c->text);
+            InterlockedExchange(&g_lua_request, 1);
+            InterlockedExchange(&g_lua_busy, 1);
+            g_cur_cmd++; g_cmd_started = false;
+            return;
+        case CMD_LUAWAIT:
+            break;
         case CMD_EXIT:
             tz_log("autotest: script complete, asking the game to quit");
             /* The game's own quit flag, checked by its main loop at 0x0095c17c (menu Quit sets it at
@@ -1003,6 +1298,17 @@ void autotest_on_present(void *d3d_device, uint32_t bb_w, uint32_t bb_h)
         {
             if (timed_out)
                 tz_log("autotest: waitflag %d=%d TIMED OUT", c->arg1, c->arg2);
+            g_cur_cmd++;
+            g_cmd_started = false;
+        }
+    }
+    else if (c->type == CMD_LUAWAIT)
+    {
+        bool timed_out = (now - g_cmd_start_tick) >= (DWORD)c->arg1;
+        if (!g_lua_busy || timed_out)
+        {
+            if (timed_out)
+                tz_log("autotest: luawait TIMED OUT");
             g_cur_cmd++;
             g_cmd_started = false;
         }

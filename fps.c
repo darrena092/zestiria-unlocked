@@ -377,6 +377,7 @@ static void __cdecl hook_calc_frame_time(void)
     g_ticks60  = ticks60;
     g_frame_dt = dt_sec;
     write_frame_time_globals();
+    autotest_on_frame_time();
 }
 
 /*
@@ -707,6 +708,7 @@ static bool build_wrapped_key_config_lua(const uint8_t *orig_luac, size_t orig_l
 
 static void __cdecl hook_lua_fparser(void *L, TZ_LuaSParser *p)
 {
+    autotest_note_lua_state(L);
     if (p && p->z && p->z->reader == (void *)mem_rebase(0x0085fe00u) && p->z->data && p->name)
     {
         TZ_LuaLoadS *ls = (TZ_LuaLoadS *)p->z->data;

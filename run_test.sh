@@ -13,6 +13,8 @@ set -euo pipefail
 #   GAME_RES   start with this resolution in the game's settings, e.g. 2560x1440
 #   TIMEOUT  seconds before the game is killed (default 75)
 #   EXPECT   newline-separated grep -E patterns that must appear in tz_patch.log
+#   SAVE     a save file to play from (see tools/mint_save.py): during the run every slot of the load
+#            list reads as this save. The save folder itself is not touched.
 # Copies the log to test_shots/tz_patch.log. Exits non-zero if the patch did not
 # finish initializing, the script did not reach its end (a hang, a crash or the
 # timeout) or an expected pattern is missing.
@@ -76,6 +78,14 @@ export WINEDLLOVERRIDES="xinput1_3=n,b;winepulse.drv=d"
 export ALSA_CONFIG_PATH="$NULL_ALSA"
 export TZ_AUTOTEST_SCRIPT="$WIN_SCRIPT"
 export TZ_AUTOTEST_DIR="$WIN_OUTDIR"
+if [[ -n "${SAVE:-}" ]]; then
+    if [[ ! -f "$SAVE" ]]; then
+        echo "run_test: no such save: $SAVE" >&2
+        exit 2
+    fi
+    SAVE_FILE="$(realpath "$SAVE")"
+    export TZ_AUTOTEST_SAVE="Z:${SAVE_FILE//\//\\}"
+fi
 export SDL_AUDIODRIVER=dummy
 
 START_MARK="$(mktemp)"
