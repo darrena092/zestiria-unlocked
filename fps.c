@@ -67,6 +67,9 @@ static uint32_t g_camera_lerp_ticks = 1;
  * "N stock frames" rather than a per-frame advance (0x0047dcd7). */
 static uint32_t g_stock_step = 2;
 
+/* This frame in stock frames (1/30 s): g_float_timestep / 2. For code that adds 1.0 per frame to a float. */
+static float g_stock_frames = 1.0f;
+
 static LARGE_INTEGER g_qpc_freq;
 static int64_t       g_last_frame_qpc = 0;
 static double        g_tick_accum     = 0.0;
@@ -369,6 +372,7 @@ static void __cdecl hook_calc_frame_time(void)
     }
 
     g_float_timestep  = (float)ticks60;
+    g_stock_frames    = (float)(ticks60 * 0.5);
     g_bresenham_ticks = accum_ticks;
 
     *g_timestep1 = safe_int_step;
@@ -542,8 +546,10 @@ static bool build_wrapped_lua(const uint8_t *orig_luac, size_t orig_len, const c
  * The listed functions get an environment whose coroutine.yield() returns once 2 ticks (1/30 s) of real
  * time have passed, carrying the remainder over per coroutine. At 30 FPS that is exactly one yield.
  * Only functions that do nothing but count or step by frames are listed. Left alone: anything that
- * polls button presses (a press lasts one frame, so it could be missed) and the Move_Pos_* walkers,
- * which feed the character controller a velocity every frame.
+ * polls button presses (a press lasts one frame, so it could be missed: TO12Discovery.Find,
+ * TO12BattleEvent.ViewSystemBook), anything that has to ask for something every frame (the VisitCommon
+ * of save and warp points keeps their prompt up) and the Move_Pos_* walkers, which feed the character
+ * controller a velocity every frame.
  */
 typedef struct {
     const char *chunk;  /* Lua chunk name; also the global table its functions live in */
@@ -557,47 +563,37 @@ static const FrameCountingScript g_frame_scripts[] = {
     { "TO12_PlayerControl",    "'Lookat_Vec','Lookat','Turn_Dir','Turn_Dir_Base3','Turn_Dir_Base2',"
                                "'Object_Fade','WaitAnimationEnd'" },
     { "TO12_NpcControl",       "'Turn_Dir_Nlmn'" },
+    /* Waits and fades counted in frames, outside the events */
+    { "TO12CameraQuake",       "'SetCameraQuake'" },   /* the quake's own ramp: see the 0x00636AE6 patch */
+    { "TO12SavePoint",         "'VisitFirst','VisitSealed','VisitRelease'" },
+    { "TO12WarpPoint",         "'VisitFirst','VisitSealed','VisitRelease'" },
+    { "TO12Shop",              "'OnExecInnEvent','InnPlayJingle'" },
+    { "TO12_MAP_VVA_STAND_FIRE",         "'FireIn','FireOut'" },
+    { "TO12_MAP_IGR_FIRE_DOOR",          "'Demo_Fire_Water'" },
+    { "TO12_GIMWALL_COMMON",             "'Break'" },
+    { "TO12_PlayerActionBreakSpiderWeb", "'Break'" },
+    { "TO12_MGS_D00_MIN_BTL_EVENT",      "'Object_Fade'" },
 };
 
-static bool build_wrapped_frame_script(const FrameCountingScript *fs, const uint8_t *orig_luac, size_t orig_len)
-{
-    static const char head[] =
-        "if not rawget(_G, '_tz_env') then\n"
-        "  local raw, run = coroutine.yield, coroutine.running\n"
-        "  local acc = setmetatable({}, { __mode = 'k' })\n"
-        "  local function gate(...)\n"
-        "    local c = run()\n"
-        "    local a = c and acc[c] or 0\n"
-        "    repeat\n"
-        "      raw(...)\n"
-        "      a = a + TO12.GetFrameRealTime() * 60\n"
-        "    until a > 1.98\n"
-        "    a = a - 2\n"
-        "    if a > 2 then a = 2 end\n"
-        "    if c then acc[c] = a end\n"
-        "  end\n"
-        "  rawset(_G, '_tz_env', setmetatable(\n"
-        "    { coroutine = setmetatable({ yield = gate }, { __index = coroutine }) },\n"
-        "    { __index = _G, __newindex = _G }))\n"
-        "end\n";
-
-    char tail[512];
-    int n;
-    if (fs->funcs)
-        n = snprintf(tail, sizeof(tail),
-                     "_tz_orig()\n"
-                     "for _, n in ipairs({ %s }) do\n"
-                     "  local f = %s[n]\n"
-                     "  if type(f) == 'function' then setfenv(f, _tz_env) end\n"
-                     "end\n",
-                     fs->funcs, fs->chunk);
-    else
-        n = snprintf(tail, sizeof(tail), "setfenv(_tz_orig, _tz_env)\n_tz_orig()\n");
-    if (n <= 0 || (size_t)n >= sizeof(tail))
-        return false;
-
-    return build_wrapped_lua(orig_luac, orig_len, head, tail);
-}
+static const char g_gate_head[] =
+    "if not rawget(_G, '_tz_env') then\n"
+    "  local raw, run = coroutine.yield, coroutine.running\n"
+    "  local acc = setmetatable({}, { __mode = 'k' })\n"
+    "  local function gate(...)\n"
+    "    local c = run()\n"
+    "    local a = c and acc[c] or 0\n"
+    "    repeat\n"
+    "      raw(...)\n"
+    "      a = a + TO12.GetFrameRealTime() * 60\n"
+    "    until a > 1.98\n"
+    "    a = a - 2\n"
+    "    if a > 2 then a = 2 end\n"
+    "    if c then acc[c] = a end\n"
+    "  end\n"
+    "  rawset(_G, '_tz_env', setmetatable(\n"
+    "    { coroutine = setmetatable({ yield = gate }, { __index = coroutine }) },\n"
+    "    { __index = _G, __newindex = _G }))\n"
+    "end\n";
 
 /*
  * Gimmick scripts that turn the frame rate into a number for something else.
@@ -629,33 +625,75 @@ static const StockRateScript g_stock_rate_scripts[] = {
     { "TO12_MAP_TOW_PDC_GIMMICK", "'StayBack'",                                true  },
     { "MAP_DUN07_CBR_GIMROCK",    "'AnimationTouchDown','AnimationCrack'",     true  },
     { "MAP_DUN07_CBR_EVEFLOOR",   "'AnimationTouchDown','AnimationCrack'",     true  },
+    { "TO12_MGS_D00_MIN_BTL_EVENT", "'Escape_Minotauros'",                     true  }, /* a fade of 600 / GetFps() frames */
 };
 
-static bool build_wrapped_stock_rate(const StockRateScript *rs, const uint8_t *orig_luac, size_t orig_len)
-{
-    static const char head[] =
-        "if not rawget(_G, '_tz_rate') then\n"
-        "  local function env(over)\n"
-        "    local gf = setmetatable(over, { __index = function(_, k) return GimmickFunction[k] end })\n"
-        "    return setmetatable({ GimmickFunction = gf }, { __index = _G, __newindex = _G })\n"
-        "  end\n"
-        "  local function half(_, f) return f / 2 end\n"
-        "  rawset(_G, '_tz_rate', {\n"
-        "    half = env({ ConvertFrame = half }),\n"
-        "    fps30 = env({ ConvertFrame = half, GetFps = function() return 30 end }) })\n"
-        "end\n";
+static const char g_rate_head[] =
+    "if not rawget(_G, '_tz_rate') then\n"
+    "  local function env(over)\n"
+    "    local gf = setmetatable(over, { __index = function(_, k) return GimmickFunction[k] end })\n"
+    "    return setmetatable({ GimmickFunction = gf }, { __index = _G, __newindex = _G })\n"
+    "  end\n"
+    "  local function half(_, f) return f / 2 end\n"
+    "  rawset(_G, '_tz_rate', {\n"
+    "    half = env({ ConvertFrame = half }),\n"
+    "    fps30 = env({ ConvertFrame = half, GetFps = function() return 30 end }) })\n"
+    "end\n";
 
-    char tail[512];
-    int n = snprintf(tail, sizeof(tail),
-                     "_tz_orig()\n"
+static bool append_setfenv(char *tail, size_t size, size_t *used, const char *funcs, const char *chunk, const char *env)
+{
+    int n = snprintf(tail + *used, size - *used,
                      "for _, n in ipairs({ %s }) do\n"
                      "  local f = %s[n]\n"
-                     "  if type(f) == 'function' then setfenv(f, _tz_rate.%s) end\n"
+                     "  if type(f) == 'function' then setfenv(f, %s) end\n"
                      "end\n",
-                     rs->funcs, rs->chunk, rs->fps30 ? "fps30" : "half");
-    if (n <= 0 || (size_t)n >= sizeof(tail))
+                     funcs, chunk, env);
+    if (n <= 0 || (size_t)n >= size - *used)
+        return false;
+    *used += (size_t)n;
+    return true;
+}
+
+/* Wraps a chunk that has rows in g_frame_scripts or g_stock_rate_scripts; false if it has none */
+static bool build_wrapped_script_envs(const char *chunk, const uint8_t *orig_luac, size_t orig_len)
+{
+    static char head[sizeof(g_gate_head) + sizeof(g_rate_head)];
+    char tail[2048];
+    size_t used = 0;
+    bool any = false, whole = false;
+
+    for (size_t k = 0; k < sizeof(g_frame_scripts) / sizeof(g_frame_scripts[0]); k++)
+    {
+        if (strcmp(chunk, g_frame_scripts[k].chunk) != 0)
+            continue;
+        any = true;
+        if (!g_frame_scripts[k].funcs)
+            whole = true;
+    }
+    for (size_t k = 0; k < sizeof(g_stock_rate_scripts) / sizeof(g_stock_rate_scripts[0]); k++)
+        if (strcmp(chunk, g_stock_rate_scripts[k].chunk) == 0)
+            any = true;
+    if (!any)
         return false;
 
+    int n = snprintf(tail, sizeof(tail), "%s", whole ? "setfenv(_tz_orig, _tz_env)\n_tz_orig()\n" : "_tz_orig()\n");
+    used = (size_t)n;
+    for (size_t k = 0; k < sizeof(g_frame_scripts) / sizeof(g_frame_scripts[0]); k++)
+    {
+        const FrameCountingScript *fs = &g_frame_scripts[k];
+        if (strcmp(chunk, fs->chunk) == 0 && fs->funcs &&
+            !append_setfenv(tail, sizeof(tail), &used, fs->funcs, fs->chunk, "_tz_env"))
+            return false;
+    }
+    for (size_t k = 0; k < sizeof(g_stock_rate_scripts) / sizeof(g_stock_rate_scripts[0]); k++)
+    {
+        const StockRateScript *rs = &g_stock_rate_scripts[k];
+        if (strcmp(chunk, rs->chunk) == 0 &&
+            !append_setfenv(tail, sizeof(tail), &used, rs->funcs, rs->chunk, rs->fps30 ? "_tz_rate.fps30" : "_tz_rate.half"))
+            return false;
+    }
+
+    snprintf(head, sizeof(head), "%s%s", g_gate_head, g_rate_head);
     return build_wrapped_lua(orig_luac, orig_len, head, tail);
 }
 
@@ -798,24 +836,9 @@ static void __cdecl hook_lua_fparser(void *L, TZ_LuaSParser *p)
             }
             else if (g_cfg.fix_high_fps_logic)
             {
-                for (size_t k = 0; k < sizeof(g_frame_scripts) / sizeof(g_frame_scripts[0]); k++)
-                {
-                    if (strcmp(p->name, g_frame_scripts[k].chunk) != 0)
-                        continue;
-                    wrapped = build_wrapped_frame_script(&g_frame_scripts[k], luac, ls->size);
-                    if (wrapped)
-                        tz_log("fps: made frame-counting script %s follow real time", p->name);
-                    break;
-                }
-                for (size_t k = 0; !wrapped && k < sizeof(g_stock_rate_scripts) / sizeof(g_stock_rate_scripts[0]); k++)
-                {
-                    if (strcmp(p->name, g_stock_rate_scripts[k].chunk) != 0)
-                        continue;
-                    wrapped = build_wrapped_stock_rate(&g_stock_rate_scripts[k], luac, ls->size);
-                    if (wrapped)
-                        tz_log("fps: gimmick script %s gets the stock game's frame numbers", p->name);
-                    break;
-                }
+                wrapped = build_wrapped_script_envs(p->name, luac, ls->size);
+                if (wrapped)
+                    tz_log("fps: script %s counts in the stock game's frames", p->name);
             }
 
             if (wrapped)
@@ -1048,6 +1071,25 @@ static void patch_high_fps_timestep_sites(uintptr_t timestep2_addr)
     else
     {
         tz_log("fps: WARNING - text scroller sites mismatch, skipping");
+    }
+
+    /* Camera quakes set from scripts (the vibrator's update, 0x00636A40): the ramp to a new strength adds a
+     * constant 1.0 per frame (0x00636AE6: fadd qword [0x00D97788]) against a length given in stock frames,
+     * so a quake rose and died away fps/30 times too fast. It now adds the stock frames that really passed. */
+    uint8_t *quake = (uint8_t *)mem_rebase(0x00636ae6u);
+    uint32_t quake_one = (uint32_t)mem_rebase(0x00d97788u), quake_imm = 0;
+    memcpy(&quake_imm, quake + 2, 4);
+    if (quake[0] == 0xDC && quake[1] == 0x05 && quake_imm == quake_one)
+    {
+        uint8_t fadd_float[6] = { 0xD8, 0x05, 0, 0, 0, 0 };
+        uint32_t frames_u32 = (uint32_t)(uintptr_t)&g_stock_frames;
+        memcpy(fadd_float + 2, &frames_u32, 4);
+        mem_write(quake, fadd_float, sizeof(fadd_float), true);
+        tz_log("fps: script camera quakes follow real time (0x00636AE6)");
+    }
+    else
+    {
+        tz_log("fps: WARNING - script camera quake site mismatch, skipping");
     }
 
     /* Fix CCharacterController::updateAction hardcoded 1/30.0f (0x00d97fa8)
