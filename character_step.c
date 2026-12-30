@@ -87,6 +87,25 @@ static void run_step(uint8_t *controller, void *world, float dt)
     *margin = stock;
 }
 
+/*
+ * The controller keeps its own list of the colliders around the character and sweeps against that. It
+ * rebuilds the list only when controller+0xa4 is set, and its update sets that when the collision world
+ * says something changed this frame (the byte at +0x30 of the object at controller+0xd0) or when the
+ * character's collision object is asleep or disabled (state 2 or 5 at +0xe4). On a frame where we do not
+ * run the update, that notice was lost: a door whose collision was switched off on such a frame stayed in
+ * the list, and the character was held by a door that was no longer there until it walked away. In the
+ * Mabinogio ruins at 175 FPS that held the player up at 11 doors in 16.
+ *
+ * So take the notice on every frame; the next step then rebuilds the list as the update itself would.
+ */
+static void note_world_change(uint8_t *controller, const uint8_t *object)
+{
+    const uint8_t *world_state = *(const uint8_t **)(controller + 0xd0);
+    int state = *(const int *)(object + 0xe4);
+    if ((world_state && world_state[0x30]) || state == 2 || state == 5)
+        controller[0xa4] = 1;
+}
+
 /* The physics world runs this for each character, always on the same thread */
 static void __attribute__((thiscall)) hook_update_action(uint8_t *controller, void *world, float dt)
 {
@@ -113,6 +132,8 @@ static void __attribute__((thiscall)) hook_update_action(uint8_t *controller, vo
         s->time = 0.0f;
         return;
     }
+
+    note_world_change(controller, object);
 
     /* Put the character back where the last step left it, unless the game has moved it since */
     if (memcmp(pos, s->shown, sizeof(s->shown)) == 0)
